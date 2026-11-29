@@ -13,6 +13,11 @@ All notable changes to Footprints are recorded here. The format follows
   also needs the app's lockfile updated. Otherwise CI's locked build of the app fails.
 - Dependabot now updates the menu bar app's own dependencies too.
 
+### Fixed
+
+- The manual install steps in Getting started and the sample outputs in the MCP and export docs
+  used 0.2.0. They now use 0.4.0, the latest release.
+
 ## [0.4.0] - 2026-11-05
 
 ### Added

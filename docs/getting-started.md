@@ -81,7 +81,7 @@ Each archive holds the binary plus `README.md`, `LICENSE`, `NOTICE`, `CHANGELOG.
 On macOS or Linux, check the sum and put the binary on the `PATH`:
 
 ```sh
-tag=v0.2.0
+tag=v0.4.0
 target=aarch64-apple-darwin
 curl -LO "https://github.com/zaccesss/footprints/releases/download/$tag/footprints-$tag-$target.tar.gz"
 curl -LO "https://github.com/zaccesss/footprints/releases/download/$tag/footprints-$tag-$target.tar.gz.sha256"
@@ -97,7 +97,7 @@ avoids that. For a browser download, `xattr -d com.apple.quarantine footprints` 
 On Windows, in PowerShell:
 
 ```powershell
-$tag = "v0.2.0"
+$tag = "v0.4.0"
 $name = "footprints-$tag-x86_64-pc-windows-msvc"
 Invoke-WebRequest "https://github.com/zaccesss/footprints/releases/download/$tag/$name.zip" -OutFile "$name.zip"
 Invoke-WebRequest "https://github.com/zaccesss/footprints/releases/download/$tag/$name.zip.sha256" -OutFile "$name.zip.sha256"
@@ -123,7 +123,7 @@ The menu bar app in [`app/`](../app/README.md) is a separate crate and is built 
 
 ```console
 $ footprints --version
-footprints 0.2.0
+footprints 0.4.0
 ```
 
 `footprints --help` lists every command. [The command reference](commands.md) has each one in

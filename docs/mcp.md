@@ -40,7 +40,7 @@ $ printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footprints_log","arguments":{"limit":2}}}' \
   | footprints mcp
-{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Footprints records file writes, shell commands and network calls made by agents on this machine. ...","protocolVersion":"2025-06-18","serverInfo":{"name":"footprints","title":"Footprints","version":"0.2.0"}}}
+{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{"listChanged":false}},"instructions":"Footprints records file writes, shell commands and network calls made by agents on this machine. ...","protocolVersion":"2025-06-18","serverInfo":{"name":"footprints","title":"Footprints","version":"0.4.0"}}}
 {"id":2,"jsonrpc":"2.0","result":{"content":[{"text":"[\n  {\n    \"id\": 4, ...","type":"text"}],"isError":false}}
 ```
 
