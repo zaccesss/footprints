@@ -52,12 +52,12 @@ A trimmed example of the start of the output:
       "resource": {
         "attributes": [
           { "key": "service.name", "value": { "stringValue": "footprints" } },
-          { "key": "service.version", "value": { "stringValue": "0.2.0" } }
+          { "key": "service.version", "value": { "stringValue": "0.4.0" } }
         ]
       },
       "scopeSpans": [
         {
-          "scope": { "name": "footprints", "version": "0.2.0" },
+          "scope": { "name": "footprints", "version": "0.4.0" },
           "spans": [
             {
               "attributes": [
