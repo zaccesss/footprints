@@ -18,6 +18,11 @@ All notable changes to Footprints are recorded here. The format follows
 - The manual install steps in Getting started and the sample outputs in the MCP and export docs
   used 0.2.0. They now use 0.4.0, the latest release.
 
+### Security
+
+- cookie 0.18.3 in the menu bar app's lockfile. It fixes private cookie nonces that could repeat in
+  processes that fork (GHSA-8wcq-xq25-7fhm). The app does not use private cookies.
+
 ## [0.4.0] - 2026-11-05
 
 ### Added
