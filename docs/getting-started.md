@@ -83,7 +83,7 @@ Each archive holds the binary plus `README.md`, `LICENSE`, `NOTICE`, `CHANGELOG.
 On macOS or Linux, check the sum and put the binary on the `PATH`:
 
 ```sh
-tag=v0.4.0
+tag=v0.5.0
 target=aarch64-apple-darwin
 curl -LO "https://github.com/zaccesss/footprints/releases/download/$tag/footprints-$tag-$target.tar.gz"
 curl -LO "https://github.com/zaccesss/footprints/releases/download/$tag/footprints-$tag-$target.tar.gz.sha256"
@@ -96,9 +96,8 @@ Linux without `shasum` can use `sha256sum -c` instead. The binaries are not sign
 so macOS may quarantine a file downloaded through a browser. Downloading with `curl` as above
 avoids that. For a browser download, `xattr -d com.apple.quarantine footprints` clears it.
 
-In releases after 0.4.0 each archive and `.sha256` file also has a signed build provenance
-attestation, which shows it was built by this repository's release workflow from the tag. With the
-GitHub CLI, once `tag` names such a release:
+From 0.5.0 each archive and `.sha256` file also has a signed build provenance attestation,
+which shows it was built by this repository's release workflow from the tag. With the GitHub CLI:
 
 ```sh
 gh attestation verify "footprints-$tag-$target.tar.gz" --repo zaccesss/footprints
@@ -107,7 +106,7 @@ gh attestation verify "footprints-$tag-$target.tar.gz" --repo zaccesss/footprint
 On Windows, in PowerShell:
 
 ```powershell
-$tag = "v0.4.0"
+$tag = "v0.5.0"
 $name = "footprints-$tag-x86_64-pc-windows-msvc"
 Invoke-WebRequest "https://github.com/zaccesss/footprints/releases/download/$tag/$name.zip" -OutFile "$name.zip"
 Invoke-WebRequest "https://github.com/zaccesss/footprints/releases/download/$tag/$name.zip.sha256" -OutFile "$name.zip.sha256"
@@ -133,7 +132,7 @@ The menu bar app in [`app/`](../app/README.md) is a separate crate and is built 
 
 ```console
 $ footprints --version
-footprints 0.4.0
+footprints 0.5.0
 ```
 
 `footprints --help` lists every command. [The command reference](commands.md) has each one in
