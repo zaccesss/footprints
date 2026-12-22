@@ -366,14 +366,12 @@ impl std::error::Error for Changed {}
 /// a permission.
 fn path_moved(e: &std::io::Error) -> bool {
     use std::io::ErrorKind;
-    if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
-        return true;
-    }
+    // a link loop is only reported as such on Unix
     #[cfg(unix)]
-    if e.raw_os_error() == Some(libc::ELOOP) {
-        return true;
-    }
-    false
+    let looped = e.raw_os_error() == Some(libc::ELOOP);
+    #[cfg(not(unix))]
+    let looped = false;
+    looped || matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 /// how many times a capture looks again when a regular file is seen both before and after an
