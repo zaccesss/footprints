@@ -7,6 +7,7 @@
 | [`ci.yml`](ci.yml), `build` job | The same triggers | A release build for each published target: macOS arm64 and x86_64, Linux x86_64 and aarch64 (musl) and Windows x86_64. Each binary is kept as a workflow artefact for seven days |
 | [`ci.yml`](ci.yml), `app` job | The same triggers | Clippy, tests and a release build of the menu bar app in [`app/`](../../app/README.md) on macOS, Windows and Ubuntu. The Ubuntu job installs WebKitGTK and libayatana-appindicator with apt first |
 | [`ci.yml`](ci.yml), `advisories` job | Every pull request, every push to `main`, on demand and every Monday at 06:17 UTC | `cargo deny check advisories` on the command line crate and on the menu bar app with [`deny.toml`](../../deny.toml). A known vulnerability, an unsound or unmaintained crate or a yanked version in either lockfile fails it unless `deny.toml` accepts it with a reason. The Monday run skips every other job |
+| [`codeql.yml`](codeql.yml) | Every pull request, every push to `main`, on demand and every Wednesday at 05:41 UTC | CodeQL on the Rust code, the workflows, the menu bar app's JavaScript and the Homebrew formula's Ruby, with no build. It replaces GitHub's default setup, which does not offer Rust |
 | [`release.yml`](release.yml), `version`, `build`, `attest`, `attach`, `package` and `publish` jobs | A pushed `v*` tag | Checks the tag against `Cargo.toml`, builds the same five targets and packages each with the docs. `attest` signs a build provenance attestation for every archive and its sha256 sum. `attach` then adds them to the existing GitHub release for the tag with `gh release upload`. `package` runs `cargo package --locked` beside the builds and `publish` publishes the crate to crates.io once both `attach` and `package` have passed |
 | [`release.yml`](release.yml), `app`, `attest-app` and `attach-app` jobs | The same tag, beside the command line builds | Builds the menu bar app with the Tauri CLI: a universal macOS `.app` in a zip, a Windows NSIS installer and a Linux `.deb` and AppImage built on Ubuntu 22.04. Each gets a sha256 file. `attest-app` signs a build provenance attestation for every bundle and sum, then `attach-app` attaches all of them to the release. The bundles are not code signed. Nothing else waits for these jobs, so a failed app build never holds up crates.io, Homebrew or winget |
 | [`release.yml`](release.yml), `homebrew` job | The same tag, once the files are attached | Fills [`packaging/homebrew/footprints.rb`](../../packaging/homebrew/footprints.rb) from the release's `.sha256` files with [`packaging/fill-checksums.sh`](../../packaging/fill-checksums.sh) then writes it to `Formula/footprints.rb` on the main branch of `zaccesss/homebrew-tap` as a Zac Bot commit. Skipped with a note in the run summary when the `TAP_TOKEN` secret is missing. A failed update is a warning that never fails the run |
@@ -62,9 +63,8 @@ warning in the same way.
 
 The `homebrew` job copies `packaging/` to a temporary folder and moves the copy to the tag's
 version first, so the formula template does not have to be bumped by hand before a release.
-`zaccesss/homebrew-tap` belongs to the maintainer, so a pull request opened with their token would
-count on their profile. The job writes to `main` instead, which the tap's ruleset allows for the
-admin role. Through the GitHub API alone it:
+The job writes straight to the tap's `main`, which the tap's ruleset allows for the admin role.
+Through the GitHub API alone it:
 
 1. Stops early when `Formula/footprints.rb` in the tap already matches the filled formula.
 2. Writes `Formula/footprints.rb` on `main` as a commit by `Zac Bot <automation@isaacadjei.me>`.

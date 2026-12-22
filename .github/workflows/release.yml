@@ -491,9 +491,8 @@ jobs:
             exit 0
           fi
 
-          # the tap belongs to the maintainer, so the formula is written straight to main as Zac Bot:
-          # a pull request opened with the maintainer's token would count on their profile. The
-          # tap's ruleset lets the admin role push to main
+          # the formula is written straight to the tap's main as an automated commit. The tap's
+          # ruleset lets the admin role push to main
           args=(-X PUT "repos/$tap/contents/$path"
             -f message="$title"
             -f content="$(base64 -w 0 "$FORMULA")"
