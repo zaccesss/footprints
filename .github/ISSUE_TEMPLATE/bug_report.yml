@@ -13,13 +13,17 @@ body:
     attributes:
       label: Which part?
       options:
-        - Claude Code hook adapter (footprints hook)
-        - Wrapper (footprints run)
+        - Hook adapters (footprints hook for Claude Code, Cursor, Codex CLI or Gemini CLI)
+        - footprints install
+        - Wrapper (footprints run or recover)
+        - Daemon (footprints daemon)
         - undo or undo --session
         - log, show or diff
+        - prune, import or budget
         - export --otel
         - MCP server (footprints mcp)
-        - Install or build
+        - Menu bar app
+        - Installing or building (release files, Homebrew, winget or cargo)
         - Something else
     validations:
       required: true
@@ -39,7 +43,7 @@ body:
     attributes:
       label: Version
       description: The output of `footprints --version` or the commit you built from.
-      placeholder: "footprints 0.2.0"
+      placeholder: "The output of footprints --version"
     validations:
       required: true
   - type: textarea

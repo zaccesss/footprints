@@ -54,9 +54,24 @@ MCP tool calls are not recorded by any adapter yet.
 
 ## Common rules for every adapter
 
-- Every `install` command only prints a snippet. Footprints never edits agent settings itself.
+- `footprints install <agent>` shows the change to the agent's settings file as a diff and writes
+  it only after a yes (or with `--yes`). It keeps every other key and entry, saves a dated backup
+  beside the file and refuses a file it cannot parse, with nothing written. `--print` only prints
+  the snippet and `--uninstall` removes the hooks again.
+- `install` and `--uninstall` treat an entry as their own when its command is
+  `footprints hook pre` or `footprints hook post`. `footprints` (or `footprints.exe`) can be named
+  alone or by a path such as `/usr/local/bin/footprints`, `~/.cargo/bin/footprints`,
+  `/Users/a/My\ Tools/footprints` or `C:\tools\footprints.exe`. `--from <agent>` and
+  `--agent <name>` can appear anywhere after `hook`. Any other form is left alone and install
+  adds its own entry beside it. That includes a path written with `$HOME`, a wrapper such as
+  `env`, a command chained with `&&` or `;` and a word that starts with an unquoted `#`, which
+  the shell reads as a comment.
 - `footprints` must be on the `PATH` the agent sees. A full path to the binary works too.
+  `footprints install` keeps that path when it refreshes the hooks. A hook it adds takes the path
+  the file already uses for Footprints. When that path is absolute and nothing is there,
+  `install` warns that those hooks cannot start.
 - The hooks always exit with status 0, so a problem in Footprints never blocks the agent's tool
   call. Errors go to standard error.
 - The agent and the terminal that reads the log must see the same `FOOTPRINTS_HOME`.
-- `--agent <name>` on a hook command changes the agent name stored in the ledger.
+- `--agent <name>` on a hook command changes the agent name stored in the ledger. A reinstall
+  keeps it at the end of the command and a hook it adds takes it too.

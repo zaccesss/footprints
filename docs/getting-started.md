@@ -46,8 +46,9 @@ brew install zaccesss/tap/footprints
 
 The formula lives in the `zaccesss/homebrew-tap` repository. Its template is
 [`packaging/homebrew/footprints.rb`](../packaging/homebrew/footprints.rb). It installs the release
-binary for the machine's platform and runs `footprints --version` with a throwaway
-`FOOTPRINTS_HOME` as its test. Upgrade with `brew upgrade footprints`.
+binary for the machine's platform. Its test runs `footprints --version`. It then does a real
+`footprints run` that creates a file with a throwaway `FOOTPRINTS_HOME` and checks that
+`footprints log` shows the `file_create`. Upgrade with `brew upgrade footprints`.
 
 ### winget on Windows
 
@@ -56,8 +57,9 @@ winget install zaccesss.Footprints
 ```
 
 > [!NOTE]
-> The package `zaccesss.Footprints` is [pending review in the winget repository](https://github.com/microsoft/winget-pkgs/pull/471542). The command
-> works once it is accepted. Until then, use Cargo or the release binaries below.
+> The package `zaccesss.Footprints` is
+> [pending review in the winget repository](https://github.com/microsoft/winget-pkgs/pull/471542).
+> The command works once it is accepted. Until then, use Cargo or the release binaries below.
 
 It installs the Windows zip from the GitHub release as a portable program with the command
 `footprints`. Upgrade with `winget upgrade zaccesss.Footprints`.
@@ -75,8 +77,8 @@ platform, each with a `.sha256` file beside it:
 | Linux on aarch64 | `footprints-<tag>-aarch64-unknown-linux-musl.tar.gz` |
 | Windows on x86_64 | `footprints-<tag>-x86_64-pc-windows-msvc.zip` |
 
-Each archive holds the binary plus `README.md`, `LICENSE`, `NOTICE`, `CHANGELOG.md` and
-`ACCESSIBILITY.md` in a folder of the same name.
+Each archive holds the binary plus `README.md`, `LICENSE`, `NOTICE`, `CHANGELOG.md`,
+`ACCESSIBILITY.md` and the `docs/` folder in a folder of the same name.
 
 On macOS or Linux, check the sum and put the binary on the `PATH`:
 
@@ -93,6 +95,14 @@ install -m 755 "footprints-$tag-$target/footprints" ~/.local/bin/footprints
 Linux without `shasum` can use `sha256sum -c` instead. The binaries are not signed or notarised,
 so macOS may quarantine a file downloaded through a browser. Downloading with `curl` as above
 avoids that. For a browser download, `xattr -d com.apple.quarantine footprints` clears it.
+
+In releases after 0.4.0 each archive and `.sha256` file also has a signed build provenance
+attestation, which shows it was built by this repository's release workflow from the tag. With the
+GitHub CLI, once `tag` names such a release:
+
+```sh
+gh attestation verify "footprints-$tag-$target.tar.gz" --repo zaccesss/footprints
+```
 
 On Windows, in PowerShell:
 
@@ -199,6 +209,9 @@ The screenshot is a real run in a real terminal. The same output as text is in
 | The daemon | The agent is an editor extension or a desktop app | [How capture works](how-capture-works.md#the-daemon) |
 | MCP | The agent should read its own ledger and undo its own mistakes | [MCP server](mcp.md) |
 
+For an agent with native hooks, `footprints install <agent>` adds the hooks to its settings
+file after showing the change and asking. Each [agent guide](agents/README.md) has the details.
+
 Hooks and the wrapper can be combined: hooks give the intent behind each tool call and the
 wrapper catches anything the hooks miss.
 
@@ -234,7 +247,10 @@ brew uninstall footprints
 
 On Windows, a winget install is removed with `winget uninstall zaccesss.Footprints`.
 
-Then remove the hook blocks from each agent's settings, as each [agent guide](agents/README.md)
-describes. Moving the data directory to the Trash removes the whole history, including every
-stored copy of every file, as [removing everything](data-and-privacy.md#removing-everything)
-describes. `footprints prune` removes only older history. Nothing else is installed: Footprints starts no service and edits no settings itself.
+Then remove the hooks from each agent's settings with `footprints install <agent> --uninstall`
+(add `--project` for a project file) or by hand as each [agent guide](agents/README.md)
+describes. It shows the change and asks first, keeps a backup and never deletes the settings
+file. Moving the data directory to the Trash removes the whole history, including every stored
+copy of every file, as [removing everything](data-and-privacy.md#removing-everything) describes.
+`footprints prune` removes only older history. Nothing else is installed: Footprints starts no
+service and changes an agent's settings only when asked.

@@ -9,19 +9,28 @@ daemon.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `footprints_log` | `session`, `agent` and `limit`, all optional. `limit` defaults to 50 | The matching actions as JSON, oldest first |
-| `footprints_diff` | `id` | The unified diff of one file action |
+| `footprints_log` | `session`, `agent` and `limit`, all optional. `limit` defaults to 50 | The matching actions as JSON, oldest first. A pending action has `pre_hash` and `pre_size` as null |
+| `footprints_diff` | `id` | The unified diff of one finished file action |
 | `footprints_undo` | `id` or `session` | What was undone. A conflict comes back as an error result |
 
 `footprints_log` and `footprints_diff` are marked read-only. `footprints_undo` is marked
 destructive, so clients that ask before destructive tools ask before it.
+
+`footprints_diff` returns file names and contents exactly as stored, since the JSON reply escapes
+control characters. It refuses an action that is still pending with an error that names only its
+id, so an agent cannot read the old contents of a file another tool call is about to change.
+Replies from `footprints_undo` show paths, session names and notes with the same visible escapes
+as the command line, one line per action.
 
 An agent can never force an undo through MCP, so it can never overwrite newer work. An undo
 that would conflict is refused exactly as `footprints undo` refuses it without `--force`.
 Commands and network calls cannot be undone here either.
 
 Nothing that removes history is offered here. `footprints prune` and `footprints import` run
-only from a terminal, so an agent can never erase or rewrite its own trail.
+only from a terminal, so an agent can never erase or rewrite its own trail. The size budget is not
+offered either. An agent can neither set it nor turn it off. The MCP server never runs the
+automatic check. `footprints install` is not offered, so only a person at a terminal can change
+an agent's settings.
 
 ## Protocol
 

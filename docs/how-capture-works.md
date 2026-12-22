@@ -99,9 +99,9 @@ with every action.
 
 ### Interrupted runs
 
-The staging path and the list of files are saved in the ledger before the child starts.
-`Ctrl+C`, a closed terminal (`SIGHUP`) and a plain `kill` (`SIGTERM`) stop the child but not the
-wrapper, which records everything once the child exits. On Windows `Ctrl+C` and `Ctrl+Break`
+The staging path and the list of files are saved in the ledger before the child starts. `Ctrl+C`,
+`Ctrl+\` (`SIGQUIT`), a closed terminal (`SIGHUP`) and a plain `kill` (`SIGTERM`) stop the child but
+not the wrapper, which records everything once the child exits. On Windows `Ctrl+C` and `Ctrl+Break`
 are handled the same way. When the console window closes, Windows ends the wrapper a few seconds
 later whatever it does, so it uses that time to record and stops there.
 
@@ -218,8 +218,13 @@ Everything lands in the data directory described in [data and privacy](data-and-
 - `blobs/` keeps each file image once under its BLAKE3 hash, compressed with zstd, so identical
   contents across actions take the space of one copy.
 - `staging/` holds the wrapper's clones while a run is in progress.
-- `locks/` holds the claim each running wrapper has on its directory and `ledger.lock`, held
-  shared by every process with the ledger open and exclusively by `footprints prune --yes`.
+- `locks/` holds the claim each running wrapper has on its directory and these lock files:
+  - `ledger.lock`, held shared by every process with the ledger open. `footprints prune --yes`
+    and the size budget check hold it alone only for their short final step.
+  - `prune.lock` and `import.lock`, so only one prune and one import run at a time.
+  - `daemon.lock`, so only one daemon records into the data directory.
+  - `budget.lock`, held while `budget.json` is changed.
+- `pruning/` holds the archive a prune is building. It is removed when the prune ends.
 
 The ledger grows until it is pruned. [Removing data](data-and-privacy.md#removing-data) has
 `footprints prune`, its archives and `footprints import`.
@@ -240,8 +245,11 @@ letters only.
 
 ## What is skipped
 
-- `.git`, `target` and `node_modules` are skipped by every tier, since they are rebuilt from
-  source or tracked by their own tool. The data directory itself is always skipped.
+- `.git`, `target` and `node_modules` inside a watched directory or root are skipped by the
+  wrapper, the shell hook's snapshot and the daemon, since they are rebuilt from source or
+  tracked by their own tool. A root that itself sits inside such a folder is still recorded. A
+  file tool hook records its own target wherever it is. The data directory itself is always
+  skipped.
 - Symlinks are recorded but never followed.
 - Changes outside the watched directory or roots are not recorded by the wrapper or the daemon.
   A hook still records a file tool's own target wherever it is.

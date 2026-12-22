@@ -18,7 +18,28 @@ fn payload(env: &Env, event: &str, tool: &str, input: serde_json::Value, tu: &st
 }
 
 fn hook(env: &Env, phase: &str, body: &str) {
-    let out = env.with_stdin(&["hook", phase], body);
+    hook_with(env, phase, body, &[]);
+}
+
+/// runs one hook with extra environment variables, checking it never fails the tool call.
+fn hook_with(env: &Env, phase: &str, body: &str, vars: &[(&str, &str)]) {
+    let mut c = env.cmd();
+    c.args(["hook", phase])
+        .envs(vars.iter().copied())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = c.spawn().unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "hooks must never fail the tool call");
     assert!(out.stdout.is_empty(), "hooks print nothing on stdout");
     assert!(
@@ -187,14 +208,28 @@ fn bad_input_never_blocks_the_agent() {
 #[test]
 fn install_prints_valid_settings_and_writes_nothing() {
     let env = Env::new();
-    let out = env.ok(&["install", "claude-code", "--print"]);
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        env.cmd()
+            .args(args)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap()
+    };
+    let out = run(&["install", "claude-code", "--print"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, footprints::CLAUDE_CODE_SETTINGS.as_bytes());
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
         v["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         "footprints hook pre"
     );
-    let refused = env.run(&["install", "claude-code"]);
-    assert!(!refused.status.success());
+    let refused = run(&["install", "claude-code"]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(env.dir()).unwrap().count(), 0);
 }
 
 #[test]
@@ -286,13 +321,6 @@ fn a_post_hook_never_adopts_another_calls_pre_image() {
     let out = env.run(&["undo", &id(later)]);
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(fs::read_to_string(&path).unwrap(), "v2 by the agent\n");
-}
-
-#[test]
-fn a_bad_hook_argument_does_not_block_the_tool() {
-    let env = Env::new();
-    let out = env.with_stdin(&["hook", "pre", "--no-such-flag"], "{}");
-    assert_eq!(out.status.code(), Some(0));
 }
 
 // regression tests for the second review round
@@ -439,4 +467,432 @@ fn a_post_hook_with_a_matching_id_but_another_file_is_not_paired() {
     assert_eq!(p2["reversible"], false, "no pre-image was taken for p2");
     let p1 = env.find("file_write", &env.path("p1"));
     assert_eq!(p1["status"], "pending");
+}
+
+/// runs an undo that must be refused and returns its message.
+fn refused_undo(env: &Env, a: &serde_json::Value) -> String {
+    let out = env.run(&["undo", &id(a)]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn note(a: &serde_json::Value) -> &str {
+    a["note"].as_str().unwrap_or("")
+}
+
+// the tools in the Claude Code matcher that had no test of their own
+
+#[test]
+fn multiedit_restores_the_pre_image() {
+    let env = Env::new();
+    let path = env.path("lib.rs");
+    fs::write(&path, "let a = 1;\nlet b = 2;\n").unwrap();
+    let input = json!({
+        "file_path": path,
+        "edits": [
+            { "old_string": "a = 1", "new_string": "a = 10" },
+            { "old_string": "b = 2", "new_string": "b = 20" }
+        ]
+    });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "MultiEdit", input.clone(), "tu_me"),
+    );
+    fs::write(&path, "let a = 10;\nlet b = 20;\n").unwrap();
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "MultiEdit", input, "tu_me"),
+    );
+    let a = env.find("file_write", &path);
+    assert_eq!(a["tool"], "MultiEdit");
+    assert_eq!(a["reversible"], true, "{a}");
+    env.ok(&["undo", &id(&a)]);
+    assert_eq!(fs::read(&path).unwrap(), b"let a = 1;\nlet b = 2;\n");
+}
+
+#[test]
+fn notebook_edit_uses_notebook_path_and_restores_bytes() {
+    let env = Env::new();
+    let path = env.path("study.ipynb");
+    let before = b"{\"cells\":[{\"source\":[\"print(1)\"]}]}\n";
+    fs::write(&path, before).unwrap();
+    // NotebookEdit names its file in notebook_path, never file_path
+    let input = json!({ "notebook_path": path, "cell_id": "c1", "new_source": "print(2)" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "NotebookEdit", input.clone(), "tu_nb"),
+    );
+    fs::write(&path, b"{\"cells\":[{\"source\":[\"print(2)\"]}]}\n").unwrap();
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "NotebookEdit", input, "tu_nb"),
+    );
+    let a = env.find("file_write", &path);
+    assert_eq!(a["status"], "recorded");
+    assert_eq!(a["reversible"], true, "{a}");
+    env.ok(&["undo", &id(&a)]);
+    assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[test]
+fn web_search_is_a_network_call() {
+    let env = Env::new();
+    let input = json!({ "query": "rust clonefile" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "WebSearch", input.clone(), "tu_ws"),
+    );
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "WebSearch", input, "tu_ws"),
+    );
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["kind"], "network");
+    assert_eq!(log[0]["status"], "recorded");
+    assert_eq!(log[0]["target"], "search: rust clonefile");
+    assert_eq!(log[0]["reversible"], false);
+    let msg = refused_undo(&env, &log[0]);
+    assert!(msg.contains("is a network call"), "{msg}");
+}
+
+// paths that are not regular files
+
+#[cfg(unix)]
+#[test]
+fn a_write_through_a_symlink_is_never_reversible() {
+    let env = Env::new();
+    let real = env.path("real.txt");
+    let link = env.path("link.txt");
+    fs::write(&real, "real\n").unwrap();
+    std::os::unix::fs::symlink("real.txt", &link).unwrap();
+    let input = json!({ "file_path": link, "content": "new\n" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Write", input.clone(), "tu_ln"),
+    );
+    // the tool writes through the link, so the link itself stays a link
+    fs::write(&link, "new\n").unwrap();
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "Write", input, "tu_ln"),
+    );
+    let a = env.find("file_write", &link);
+    assert_eq!(a["status"], "recorded");
+    assert_eq!(a["reversible"], false, "{a}");
+    assert!(note(&a).contains("it is a symlink"), "{a}");
+    let msg = refused_undo(&env, &a);
+    assert!(msg.contains("not reversible"), "{msg}");
+    assert!(msg.contains("it is a symlink"), "{msg}");
+    // nothing on disk moved
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        std::path::Path::new("real.txt")
+    );
+    assert_eq!(fs::read(&real).unwrap(), b"new\n");
+}
+
+#[test]
+fn a_write_whose_path_is_a_directory_is_never_reversible() {
+    let env = Env::new();
+    // a file replaced by a folder: the old bytes are stored but the folder is not
+    let swapped = env.path("swapped");
+    fs::write(&swapped, "file\n").unwrap();
+    let input = json!({ "file_path": swapped, "content": "x" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Write", input.clone(), "tu_d1"),
+    );
+    fs::remove_file(&swapped).unwrap();
+    fs::create_dir(&swapped).unwrap();
+    fs::write(swapped.join("inner.txt"), "inner\n").unwrap();
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "Write", input, "tu_d1"),
+    );
+    // a folder at the path before and after, as a failed Write to a folder leaves it
+    let folder = env.path("folder");
+    fs::create_dir(&folder).unwrap();
+    let input = json!({ "file_path": folder, "content": "x" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Write", input.clone(), "tu_d2"),
+    );
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUseFailure", "Write", input, "tu_d2"),
+    );
+
+    for path in [&swapped, &folder] {
+        let a = env.find("file_write", path);
+        assert_eq!(a["status"], "recorded", "{a}");
+        assert_eq!(a["reversible"], false, "{a}");
+        assert!(note(&a).contains("it is a directory"), "{a}");
+        let msg = refused_undo(&env, &a);
+        assert!(msg.contains("not reversible"), "{msg}");
+        assert!(msg.contains("it is a directory"), "{msg}");
+        assert!(path.is_dir());
+    }
+    assert_eq!(fs::read(swapped.join("inner.txt")).unwrap(), b"inner\n");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+// failed and interrupted calls
+
+#[test]
+fn a_failed_write_that_changed_nothing_leaves_no_entry() {
+    let env = Env::new();
+    let path = env.path("kept.txt");
+    fs::write(&path, "kept\n").unwrap();
+    let input = json!({ "file_path": path, "content": "never written\n" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Write", input.clone(), "tu_fn"),
+    );
+    let mut body: serde_json::Value = serde_json::from_str(&payload(
+        &env,
+        "PostToolUseFailure",
+        "Write",
+        input,
+        "tu_fn",
+    ))
+    .unwrap();
+    body["error"] = json!("EACCES: permission denied");
+    hook(&env, "post", &body.to_string());
+    assert!(env.log().is_empty(), "{:?}", env.log());
+    assert_eq!(fs::read(&path).unwrap(), b"kept\n");
+}
+
+#[test]
+fn a_failed_write_that_changed_the_file_is_still_undoable() {
+    let env = Env::new();
+    let path = env.path("half.txt");
+    fs::write(&path, "whole\n").unwrap();
+    let input = json!({ "file_path": path, "content": "whole and more\n" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Write", input.clone(), "tu_fc"),
+    );
+    // the write stopped part of the way through
+    fs::write(&path, "wh").unwrap();
+    let mut body: serde_json::Value = serde_json::from_str(&payload(
+        &env,
+        "PostToolUseFailure",
+        "Write",
+        input,
+        "tu_fc",
+    ))
+    .unwrap();
+    body["error"] = json!("ENOSPC: no space left on device\nat write");
+    hook(&env, "post", &body.to_string());
+    let a = env.find("file_write", &path);
+    assert_eq!(a["status"], "recorded");
+    assert_eq!(a["reversible"], true, "{a}");
+    assert!(
+        note(&a).contains("the tool call failed: ENOSPC: no space left on device"),
+        "{a}"
+    );
+    assert!(
+        !note(&a).contains("at write"),
+        "only the first line is kept: {a}"
+    );
+    env.ok(&["undo", &id(&a)]);
+    assert_eq!(fs::read(&path).unwrap(), b"whole\n");
+}
+
+#[test]
+fn an_interrupted_call_is_noted() {
+    let env = Env::new();
+    let input = json!({ "command": "sleep 100" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Bash", input.clone(), "tu_int"),
+    );
+    let mut body: serde_json::Value = serde_json::from_str(&payload(
+        &env,
+        "PostToolUseFailure",
+        "Bash",
+        input,
+        "tu_int",
+    ))
+    .unwrap();
+    body["error"] = json!("Interrupted by user");
+    body["is_interrupt"] = json!(true);
+    hook(&env, "post", &body.to_string());
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["status"], "recorded");
+    let n = note(&log[0]);
+    assert!(n.contains("the tool call was interrupted"), "{n}");
+    assert!(!n.contains("the tool call failed"), "{n}");
+}
+
+// post hooks with no pre hook
+
+#[test]
+fn a_post_only_bash_call_says_changes_were_not_recorded() {
+    let env = Env::new();
+    fs::write(env.path("out.txt"), "old\n").unwrap();
+    let input = json!({ "command": "echo new > out.txt", "description": "overwrite" });
+    // the pre hook never ran, so the change cannot be told apart from anything else
+    fs::write(env.path("out.txt"), "new\n").unwrap();
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "Bash", input, "tu_po"),
+    );
+    let log = env.log();
+    assert_eq!(log.len(), 1, "no file change is guessed: {log:?}");
+    assert_eq!(log[0]["kind"], "command");
+    assert_eq!(log[0]["status"], "recorded");
+    assert_eq!(log[0]["target"], "echo new > out.txt");
+    assert_eq!(log[0]["intent"], "overwrite");
+    assert_eq!(log[0]["reversible"], false);
+    assert!(
+        note(&log[0])
+            .contains("no pre-image: the pre hook did not run, so file changes were not recorded"),
+        "{}",
+        log[0]
+    );
+    assert_eq!(fs::read(env.path("out.txt")).unwrap(), b"new\n");
+}
+
+#[test]
+fn a_post_only_web_fetch_is_recorded() {
+    let env = Env::new();
+    let input = json!({ "url": "https://example.org/a", "prompt": "read" });
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "WebFetch", input, "tu_wf"),
+    );
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(log[0]["kind"], "network");
+    assert_eq!(log[0]["status"], "recorded");
+    assert_eq!(log[0]["target"], "https://example.org/a");
+    assert_eq!(log[0]["tool"], "WebFetch");
+    assert_eq!(log[0]["reversible"], false);
+    assert_eq!(note(&log[0]), "network call; it cannot be undone");
+    let msg = refused_undo(&env, &log[0]);
+    assert!(msg.contains("is a network call"), "{msg}");
+}
+
+#[test]
+fn a_background_command_is_noted() {
+    let env = Env::new();
+    let input = json!({ "command": "npm run dev > dev.log", "run_in_background": true });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Bash", input.clone(), "tu_bg"),
+    );
+    fs::write(env.path("dev.log"), "started\n").unwrap();
+    hook(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "Bash", input, "tu_bg"),
+    );
+    let cmd = env
+        .log()
+        .into_iter()
+        .find(|a| a["kind"] == "command")
+        .unwrap();
+    let n = note(&cmd);
+    assert!(
+        n.contains("the command was started in the background, so only changes made before this hook ran were recorded"),
+        "{n}"
+    );
+    assert!(n.contains("1 file change(s) recorded"), "{n}");
+    let made = env.find("file_create", &env.path("dev.log"));
+    assert_eq!(made["parent_id"], cmd["id"]);
+}
+
+// a command whose working directory outgrows the limits between the pre and post hooks
+
+#[test]
+fn a_command_that_outgrows_the_file_cap_says_so() {
+    let env = Env::new();
+    fs::write(env.path("a.txt"), "a\n").unwrap();
+    let input = json!({ "command": "make many" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Bash", input.clone(), "tu_cap"),
+    );
+    for i in 0..6 {
+        fs::write(env.path(&format!("gen{i}.txt")), "g\n").unwrap();
+    }
+    hook_with(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "Bash", input, "tu_cap"),
+        &[("FOOTPRINTS_MAX_FILES", "3")],
+    );
+    let cmd = env
+        .log()
+        .into_iter()
+        .find(|a| a["kind"] == "command")
+        .unwrap();
+    let n = note(&cmd);
+    assert!(
+        n.contains("the directory grew past 3 files, so files beyond that were not checked"),
+        "{n}"
+    );
+}
+
+#[test]
+fn a_command_that_runs_out_of_time_says_so() {
+    let env = Env::new();
+    let input = json!({ "command": "make many" });
+    hook(
+        &env,
+        "pre",
+        &payload(&env, "PreToolUse", "Bash", input.clone(), "tu_time"),
+    );
+    for i in 0..3 {
+        fs::write(env.path(&format!("gen{i}.txt")), "g\n").unwrap();
+    }
+    // no time at all for the post hook, so not one changed path is checked
+    hook_with(
+        &env,
+        "post",
+        &payload(&env, "PostToolUse", "Bash", input, "tu_time"),
+        &[("FOOTPRINTS_SNAPSHOT_SECONDS", "0")],
+    );
+    let log = env.log();
+    let cmd = log.iter().find(|a| a["kind"] == "command").unwrap();
+    let n = note(cmd);
+    assert!(
+        n.contains("3 changed path(s) were not recorded because the hook ran out of time"),
+        "{n}"
+    );
+    assert!(n.contains("0 file change(s) recorded"), "{n}");
+    assert_eq!(log.len(), 1, "{log:?}");
 }

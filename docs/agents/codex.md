@@ -51,11 +51,17 @@ non-zero status, so a failed call is recorded like a finished one.
    command -v footprints
    ```
 
-2. Print the hook configuration:
+2. Add the hooks:
 
    ```sh
-   footprints install codex --print
+   footprints install codex
    ```
+
+   It shows the change to `~/.codex/hooks.json` (or `hooks.json` inside `CODEX_HOME` when that is
+   set) as a diff and asks before it writes anything. It keeps a dated backup of the original
+   beside the file and leaves every other entry as it was. `--project` changes
+   `.codex/hooks.json` in the current folder instead and `--file PATH` changes any other file.
+   To merge by hand instead, `footprints install codex --print` prints this block:
 
    ```json
    {
@@ -80,19 +86,19 @@ non-zero status, so a failed call is recorded like a finished one.
    Codex reads `matcher` as a regular expression. Its shell tool and its unified exec tool both
    match as `Bash`.
 
-3. Merge it into one hooks file. If the file already has hooks, add these entries to its event
-   arrays.
+   The hooks can live in either of these files. A hand merge adds the entries to the event
+   arrays of a file that already has hooks.
 
-   | File | Scope |
-   | --- | --- |
-   | `~/.codex/hooks.json` | Every project |
-   | `<repo>/.codex/hooks.json` | One project. Codex loads it only when the project's `.codex/` layer is trusted |
+   | File | Scope | Install flag |
+   | --- | --- | --- |
+   | `~/.codex/hooks.json` | Every project | None |
+   | `<repo>/.codex/hooks.json` | One project. Codex loads it only when the project's `.codex/` layer is trusted | `--project` |
 
    Codex also reads hooks from inline `[hooks]` tables in `~/.codex/config.toml` or a project's
-   `.codex/config.toml`, with the same event schema. The JSON file is the simpler place to paste
-   the printed block.
+   `.codex/config.toml`, with the same event schema. `footprints install` only edits the JSON
+   file.
 
-4. Hooks are on by default in current Codex versions. If they were turned off, enable them in
+3. Hooks are on by default in current Codex versions. If they were turned off, enable them in
    `~/.codex/config.toml`:
 
    ```toml
@@ -102,7 +108,7 @@ non-zero status, so a failed call is recorded like a finished one.
 
    Older versions used `codex_hooks` as the key, which still works as an alias.
 
-5. Start Codex and run `/hooks`. Codex runs no new or changed hook until it has been reviewed
+4. Start Codex and run `/hooks`. Codex runs no new or changed hook until it has been reviewed
    and trusted there. Trust is tied to the exact hook definition, so editing the block later
    means trusting it again.
 
@@ -142,7 +148,9 @@ codex mcp add footprints -- footprints mcp
 
 ## Remove it
 
-1. Delete the two Footprints entries from `hooks.json` (or the matching `[hooks]` tables).
+1. Run `footprints install codex --uninstall` (add `--project` for a project file). It removes
+   only the Footprints entries, shows the change and asks first. Entries written by hand as
+   `[hooks]` tables in `config.toml` are removed by hand.
 2. Delete the `[mcp_servers.footprints]` table from `config.toml` if it was added.
 3. Restart Codex. `/hooks` confirms the hooks are gone.
 

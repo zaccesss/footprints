@@ -11,6 +11,10 @@ use std::time::Duration;
 
 pub(crate) const SCHEMA_VERSION: i64 = 2;
 
+/// a pending action older than this is a call that was denied or never reported back. A post
+/// hook never pairs with one. `footprints import` refuses a pending row younger than this.
+pub const PAIRING_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -193,19 +197,31 @@ pub struct Store {
     conn: Connection,
     pub blobs: BlobStore,
     home: PathBuf,
-    _ledger_lock: std::fs::File,
+    ledger_lock: std::fs::File,
+    /// how the lock is held now. Only a prune ever changes it after the open
+    lock_mode: std::cell::Cell<LockMode>,
 }
 
 /// how a store holds `locks/ledger.lock`. Every process that reads or writes the ledger holds
-/// it shared; `footprints prune` alone holds it exclusively, since it deletes blobs that a
-/// running daemon, wrapper or hook may be about to point a new action at.
+/// it shared. A prune holds it shared too while it plans and builds its archive, then
+/// exclusively for the short step that deletes rows and blobs, since a running daemon, wrapper
+/// or hook may be about to point a new action at one of those blobs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockMode {
     Shared,
     Exclusive,
 }
 
-/// the error `open_exclusive` returns when another process holds the ledger lock.
+/// how long a prune waits to hold the ledger alone for its final step. A hook holds the ledger
+/// for a few milliseconds, so this outlasts any hook that happens to be running and still
+/// gives up quickly when a wrapper, the daemon or the MCP server has the ledger open.
+pub(crate) const ALONE_WAIT: Duration = Duration::from_secs(2);
+
+/// the pause between two tries for the lock while waiting.
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// the error for a prune that needs the ledger to itself while another process holds the
+/// ledger lock: from `open_exclusive` at its start and from its final step.
 #[derive(Debug)]
 pub struct Busy;
 
@@ -233,9 +249,104 @@ pub fn default_home() -> Result<PathBuf> {
 /// creates a directory that only the owner can read, since it holds copies of whatever files
 /// an agent touched, secrets included.
 pub fn private_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)
+    private_dir_all(path)
+}
+
+/// creates a folder and any missing parents with mode 0700 at mkdir, so none of them is ever
+/// readable by others whatever the umask. The folder itself is narrowed to 0700 if it already
+/// existed wider.
+pub fn private_dir_all(path: &Path) -> Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(path)
         .with_context(|| format!("creating directory {}", path.display()))?;
     crate::snapshot::set_mode(path, Some(0o700))
+}
+
+/// open options that create a file with mode 0600 from the start, so a new file is never
+/// readable by others even for a moment. The mode only applies when the file is created.
+pub fn private_options() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+/// opens a file under the data directory with `opts` (normally from [`private_options`]) and
+/// narrows it to 0600 when an earlier version of footprints left it readable by others. The
+/// narrowing is best effort: a file owned by another account is still opened.
+pub fn open_private(opts: &std::fs::OpenOptions, path: &Path) -> std::io::Result<std::fs::File> {
+    let f = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(md) = f.metadata()
+            && md.is_file()
+            && md.permissions().mode() & 0o077 != 0
+        {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(f)
+}
+
+/// writes a whole file, creating it with mode 0600. An existing file is truncated and keeps
+/// the mode its owner gave it.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = private_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(bytes)
+}
+
+/// makes sure an SQLite database file exists with mode 0600 before SQLite opens it. SQLite
+/// gives the -wal and -shm files it creates beside it the same mode, so the whole ledger stays
+/// private whatever the umask.
+pub fn private_database(path: &Path) -> Result<()> {
+    open_private(private_options().read(true).write(true).create(true), path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    Ok(())
+}
+
+/// the file creation mask the process started with, before [`tighten_umask`] changed it.
+/// `u32::MAX` means it was never changed.
+#[cfg(unix)]
+static INHERITED_UMASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// sets the process umask to 077 as a second line of defence behind the explicit modes, and
+/// remembers the old mask so `footprints run` can give it back to the command it starts.
+pub fn tighten_umask() {
+    #[cfg(unix)]
+    {
+        // SAFETY: umask only changes this process's file creation mask and cannot fail
+        let old = unsafe { libc::umask(0o077) };
+        INHERITED_UMASK.store(old as u32, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// the umask the process inherited. None when [`tighten_umask`] has not run or on Windows,
+/// which has no umask.
+pub fn inherited_umask() -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let m = INHERITED_UMASK.load(std::sync::atomic::Ordering::SeqCst);
+        if m != u32::MAX {
+            return Some(m);
+        }
+    }
+    None
 }
 
 pub(crate) const COLUMNS: &str = "id, time_ms, end_time_ms, agent, session, kind, target, pre_hash, post_hash, \
@@ -291,24 +402,33 @@ impl Store {
 
     /// opens the ledger as its only user, failing with [`Busy`] when any other footprints
     /// process has it open. Other processes that start meanwhile wait until this store is
-    /// dropped.
+    /// dropped or a prune steps it down to a shared hold.
     pub fn open_exclusive(home: &Path) -> Result<Self> {
         Self::open_with(home, LockMode::Exclusive)
     }
 
-    fn open_with(home: &Path, mode: LockMode) -> Result<Self> {
+    fn open_with(home: &Path, lock: LockMode) -> Result<Self> {
         let db = home.join("ledger.db");
         let first_use = !db.exists();
-        std::fs::create_dir_all(home)
-            .with_context(|| format!("creating data directory {}", home.display()))?;
+        {
+            let mut b = std::fs::DirBuilder::new();
+            b.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(home)
+                .with_context(|| format!("creating data directory {}", home.display()))?;
+        }
         if first_use {
             // narrowed when the ledger is first made there; a directory already in use is left
             // as its owner set it
             crate::snapshot::set_mode(home, Some(0o700))?;
         }
-        let ledger_lock = take_ledger_lock(home, mode)?;
+        let ledger_lock = take_ledger_lock(home, lock)?;
+        private_database(&db)?;
         let conn = Connection::open(&db)?;
-        crate::snapshot::set_mode(&db, Some(0o600))?;
         // hooks for parallel tool calls can write at the same moment, so wait rather than fail
         conn.busy_timeout(Duration::from_secs(10))?;
         // journal_mode is persistent, so it is only written once and later hooks open without
@@ -344,12 +464,77 @@ impl Store {
             conn,
             blobs,
             home: home.to_path_buf(),
-            _ledger_lock: ledger_lock,
+            ledger_lock,
+            lock_mode: std::cell::Cell::new(lock),
         })
     }
 
     pub fn home(&self) -> &Path {
         &self.home
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.home.join("locks").join("ledger.lock")
+    }
+
+    /// steps an exclusive hold on the ledger down to the shared one every other process takes,
+    /// so they can open the ledger and record again. A file is never locked while it already
+    /// holds a lock: the standard library leaves that unspecified and on Windows the second
+    /// lock would conflict with the first. So the lock is given up and taken again on the same
+    /// handle. Another process can get in between the two, which is why a prune checks its
+    /// rows again once it holds the ledger alone.
+    pub(crate) fn share_ledger(&self) -> Result<()> {
+        if self.lock_mode.get() == LockMode::Shared {
+            return Ok(());
+        }
+        let path = self.lock_path();
+        self.ledger_lock
+            .unlock()
+            .with_context(|| format!("could not unlock {}", path.display()))?;
+        // waits like any other open does. Only another prune's short exclusive step is ever
+        // in the way
+        self.ledger_lock
+            .lock_shared()
+            .with_context(|| format!("could not lock {}", path.display()))?;
+        self.lock_mode.set(LockMode::Shared);
+        Ok(())
+    }
+
+    /// steps the shared hold up to an exclusive one, trying for at most `wait`. Fails with
+    /// [`Busy`] when another process still has the ledger open by then. The shared hold is
+    /// taken back first, so the store is never left without the lock. The lock is given up
+    /// before it is asked for again, as in [`Store::share_ledger`].
+    pub(crate) fn take_ledger_alone(&self, wait: Duration) -> Result<()> {
+        if self.lock_mode.get() == LockMode::Exclusive {
+            return Ok(());
+        }
+        let path = self.lock_path();
+        self.ledger_lock
+            .unlock()
+            .with_context(|| format!("could not unlock {}", path.display()))?;
+        let deadline = std::time::Instant::now() + wait;
+        let failed = loop {
+            match self.ledger_lock.try_lock() {
+                Ok(()) => {
+                    self.lock_mode.set(LockMode::Exclusive);
+                    return Ok(());
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        break anyhow::Error::from(Busy);
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    break anyhow::Error::from(e)
+                        .context(format!("could not lock {}", path.display()));
+                }
+            }
+        };
+        self.ledger_lock
+            .lock_shared()
+            .with_context(|| format!("could not lock {}", path.display()))?;
+        Err(failed)
     }
 
     pub(crate) fn conn(&self) -> &Connection {
@@ -564,8 +749,11 @@ impl Store {
         Ok(out)
     }
 
-    /// finds the pending action a post hook belongs to. With a tool use id the tool and target
-    /// must match too, so a reused or forged id cannot attach a post-image to another file. A
+    /// finds the pending action a post hook belongs to. A row older than a day is never
+    /// paired: no tool call runs that long. A row restored by `footprints import` is
+    /// always at least that old, so an archive cannot plant a pre-image for a later call.
+    /// With a tool use id the tool and target must match too, so a reused or forged id cannot
+    /// attach a post-image to another file. A
     /// row with a different tool use id belongs to another call, often a denied one. It is never
     /// adopted, since its old pre-image would let an undo erase later edits.
     pub fn find_pending(
@@ -575,18 +763,19 @@ impl Store {
         tool: &str,
         target: Option<&str>,
     ) -> Result<Option<Action>> {
+        let since = now_ms() - PAIRING_MAX_AGE_MS;
         let sql = format!(
             "SELECT {COLUMNS} FROM actions WHERE status = 'pending' AND parent_id IS NULL
              AND tool = ?1 AND (?2 IS NULL OR {t2}) AND (?3 IS NULL OR session = ?3)
              AND ((?4 IS NOT NULL AND tool_use_id = ?4) OR (?4 IS NULL AND tool_use_id IS NULL))
-             ORDER BY id DESC LIMIT 1",
+             AND time_ms >= ?5 ORDER BY id DESC LIMIT 1",
             t2 = target_eq(2)
         );
         let found = self
             .conn
             .query_row(
                 &sql,
-                params![tool, target, session, tool_use_id],
+                params![tool, target, session, tool_use_id, since],
                 row_to_action,
             )
             .optional()?;
@@ -597,12 +786,12 @@ impl Store {
         let sql = format!(
             "SELECT {COLUMNS} FROM actions WHERE status = 'pending' AND parent_id IS NULL
              AND tool = ?1 AND (?2 IS NULL OR {t2}) AND (?3 IS NULL OR session = ?3)
-             AND tool_use_id IS NULL ORDER BY id DESC LIMIT 1",
+             AND tool_use_id IS NULL AND time_ms >= ?4 ORDER BY id DESC LIMIT 1",
             t2 = target_eq(2)
         );
         Ok(self
             .conn
-            .query_row(&sql, params![tool, target, session], row_to_action)
+            .query_row(&sql, params![tool, target, session, since], row_to_action)
             .optional()?)
     }
 
@@ -685,12 +874,11 @@ fn take_ledger_lock(home: &Path, mode: LockMode) -> Result<std::fs::File> {
     let dir = home.join("locks");
     private_dir(&dir)?;
     let path = dir.join("ledger.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let file = open_private(
+        private_options().create(true).truncate(false).write(true),
+        &path,
+    )
+    .with_context(|| format!("opening {}", path.display()))?;
     match mode {
         LockMode::Shared => file
             .lock_shared()
@@ -891,6 +1079,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_row_older_than_a_day_is_never_paired() {
+        let (_d, store) = temp_store();
+        for id in [Some("tu_old"), None] {
+            let mut a = Action::new("t", "s", Kind::FileWrite, "/f");
+            a.status = Status::Pending;
+            a.tool = Some("Write".into());
+            a.tool_use_id = id.map(str::to_string);
+            a.time_ms = now_ms() - PAIRING_MAX_AGE_MS - 60_000;
+            store.insert(&a).unwrap();
+        }
+        // a restored row cannot lend its pre-image to a call, with a call id or without one
+        for id in [Some("tu_old"), None, Some("tu_new")] {
+            assert!(
+                store
+                    .find_pending(Some("s"), id, "Write", Some("/f"))
+                    .unwrap()
+                    .is_none(),
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
     fn file_cache_needs_the_whole_key() {
         let (_d, store) = temp_store();
         let h = store.blobs.put(b"x").unwrap();
@@ -910,6 +1121,320 @@ mod tests {
         assert_eq!(mode(store.home()), 0o700);
         assert_eq!(mode(&d.path().join("home/blobs")), 0o700);
         assert_eq!(mode(&d.path().join("home/ledger.db")), 0o600);
+    }
+
+    /// another handle on the ledger lock, as another process would hold one.
+    fn other_handle(home: &Path) -> std::fs::File {
+        std::fs::File::options()
+            .write(true)
+            .open(home.join("locks").join("ledger.lock"))
+            .unwrap()
+    }
+
+    fn would_block(r: std::result::Result<(), std::fs::TryLockError>) -> bool {
+        matches!(r, Err(std::fs::TryLockError::WouldBlock))
+    }
+
+    #[test]
+    fn the_ledger_hold_steps_down_and_up_on_one_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = Store::open_exclusive(&home).unwrap();
+        let other = other_handle(&home);
+        assert!(would_block(other.try_lock_shared()), "held alone at first");
+        store.share_ledger().unwrap();
+        other
+            .try_lock_shared()
+            .expect("another process can open the ledger once it is shared");
+        // while the other process keeps the ledger it cannot be taken alone
+        let err = store
+            .take_ledger_alone(Duration::from_millis(50))
+            .unwrap_err();
+        assert!(err.is::<Busy>(), "{err:#}");
+        // and the shared hold was taken back, so nobody else can have it alone either
+        other.unlock().unwrap();
+        assert!(
+            would_block(other.try_lock()),
+            "the store kept a shared hold"
+        );
+        store.take_ledger_alone(Duration::from_millis(50)).unwrap();
+        assert!(would_block(other.try_lock_shared()), "held alone again");
+        drop(store);
+        other.try_lock().expect("a dropped store holds nothing");
+    }
+
+    #[test]
+    fn taking_the_ledger_alone_waits_for_a_holder_that_is_about_to_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = Store::open(&home).unwrap();
+        let other = other_handle(&home);
+        other.lock_shared().unwrap();
+        // a hook that finishes a moment later. Dropping the handle gives its hold up
+        let hook = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(other);
+        });
+        store.take_ledger_alone(Duration::from_secs(60)).unwrap();
+        hook.join().unwrap();
+        assert!(would_block(other_handle(&home).try_lock_shared()));
+    }
+
+    #[test]
+    fn shared_holders_coexist_and_exclusive_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let one = Store::open(&home).unwrap();
+        let two = Store::open(&home).unwrap();
+        // both shared holders can read and write side by side
+        one.insert(&Action::new("a", "s", Kind::Command, "one"))
+            .unwrap();
+        two.insert(&Action::new("a", "s", Kind::Command, "two"))
+            .unwrap();
+        assert_eq!(one.list(&Filter::default()).unwrap().len(), 2);
+        let err = Store::open_exclusive(&home).err().expect("busy");
+        assert!(err.is::<Busy>(), "{err:#}");
+        drop(one);
+        let err = Store::open_exclusive(&home).err().expect("still busy");
+        assert!(err.is::<Busy>(), "{err:#}");
+        drop(two);
+        let alone = Store::open_exclusive(&home).unwrap();
+        assert!(would_block(other_handle(&home).try_lock_shared()));
+        // a second exclusive open is refused too, never left waiting
+        let err = Store::open_exclusive(&home).err().expect("busy");
+        assert!(err.is::<Busy>(), "{err:#}");
+        drop(alone);
+        Store::open_exclusive(&home).unwrap();
+    }
+
+    #[test]
+    fn a_shared_open_waits_for_an_exclusive_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let alone = Store::open_exclusive(&home).unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = {
+            let home = home.clone();
+            let released = released.clone();
+            std::thread::spawn(move || {
+                let store = Store::open(&home).unwrap();
+                // the open only returns once the exclusive holder has gone
+                tx.send(released.load(std::sync::atomic::Ordering::SeqCst))
+                    .unwrap();
+                drop(store);
+            })
+        };
+        // the waiting open has not returned while the holder stays
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "a shared open went ahead beside an exclusive holder"
+        );
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(alone);
+        let saw_release = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(saw_release);
+        opener.join().unwrap();
+    }
+
+    /// the bytes of a ledger with no connection open, so nothing is still in its WAL.
+    fn ledger_bytes(home: &Path) -> Vec<u8> {
+        std::fs::read(home.join("ledger.db")).unwrap()
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_with_the_file_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = Store::open(&home).unwrap();
+        store
+            .insert(&Action::new("a", "s", Kind::Command, "kept"))
+            .unwrap();
+        drop(store);
+        {
+            let c = Connection::open(home.join("ledger.db")).unwrap();
+            c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let before = ledger_bytes(&home);
+        let err = Store::open(&home).err().expect("a newer schema is refused");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&format!(
+                "was written by a newer footprints (schema {}); upgrade to read it",
+                SCHEMA_VERSION + 1
+            )),
+            "{msg}"
+        );
+        assert_eq!(ledger_bytes(&home), before, "the ledger is not rewritten");
+        let c = Connection::open(home.join("ledger.db")).unwrap();
+        let v: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION + 1);
+        let n: i64 = c
+            .query_row("SELECT COUNT(*) FROM actions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_version_1_ledger_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        private_dir_all(&home).unwrap();
+        {
+            // the first schema had no staging column
+            let v1 = SCHEMA.replace(",\n        staging TEXT", "");
+            assert!(!v1.contains("staging"), "the old table is built without it");
+            let c = Connection::open(home.join("ledger.db")).unwrap();
+            c.execute_batch(&v1).unwrap();
+            c.execute(
+                "INSERT INTO actions (time_ms, agent, session, kind, target, reversible, status)
+                 VALUES (?1, 'old', 'v1', 'command', 'echo old', 0, 'recorded')",
+                params![now_ms()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO file_cache (path, size, mtime_ns, ino, ctime_ns, hash)
+                 VALUES ('/p', 1, 2, 3, 4, 'x')",
+                [],
+            )
+            .unwrap();
+            c.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let store = Store::open(&home).unwrap();
+        let old = store.list(&Filter::default()).unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].target, "echo old");
+        assert_eq!(old[0].staging, None);
+        let mut a = Action::new("new", "v2", Kind::Command, "echo new");
+        a.status = Status::Pending;
+        a.staging = Some("/staged".into());
+        let id = store.insert(&a).unwrap();
+        assert_eq!(
+            store.require(id).unwrap().staging.as_deref(),
+            Some("/staged")
+        );
+        let v: i64 = store
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        // the old cache is dropped and rebuilt empty rather than migrated
+        let cached: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM file_cache", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cached, 0);
+        drop(store);
+        // and a second open finds nothing left to migrate
+        assert_eq!(
+            Store::open(&home)
+                .unwrap()
+                .list(&Filter::default())
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    fn pending(store: &Store, target: &str, tool_use_id: Option<&str>) -> i64 {
+        let mut a = Action::new("t", "s", Kind::FileWrite, target);
+        a.status = Status::Pending;
+        a.tool = Some("Write".into());
+        a.tool_use_id = tool_use_id.map(str::to_string);
+        store.insert(&a).unwrap()
+    }
+
+    #[test]
+    fn find_pending_falls_back_to_a_pre_hook_without_an_id() {
+        let (_d, store) = temp_store();
+        let bare = pending(&store, "/f", None);
+        // a post hook with an id pairs with the pre hook that had none
+        let found = store
+            .find_pending(Some("s"), Some("tu_late"), "Write", Some("/f"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, bare);
+        // a row with its own id wins over the bare one
+        let with_id = pending(&store, "/f", Some("tu_late"));
+        let found = store
+            .find_pending(Some("s"), Some("tu_late"), "Write", Some("/f"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, with_id);
+        // the fallback still needs the tool and target to agree
+        assert!(
+            store
+                .find_pending(Some("s"), Some("tu_x"), "Edit", Some("/f"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .find_pending(Some("s"), Some("tu_x"), "Write", Some("/g"))
+                .unwrap()
+                .is_none()
+        );
+        // and a post hook without an id never takes a row that has one
+        let (_d2, other) = temp_store();
+        pending(&other, "/f", Some("tu_1"));
+        assert!(
+            other
+                .find_pending(Some("s"), None, "Write", Some("/f"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn latest_and_newer_for_target_look_at_that_target_only() {
+        let (_d, store) = temp_store();
+        assert!(store.latest_for_target("/f").unwrap().is_none());
+        let first = store
+            .insert(&Action::new("a", "s", Kind::FileWrite, "/f"))
+            .unwrap();
+        let other = store
+            .insert(&Action::new("a", "s", Kind::FileWrite, "/g"))
+            .unwrap();
+        assert_eq!(store.latest_for_target("/f").unwrap().unwrap().id, first);
+        assert!(!store.newer_for_target("/f", first).unwrap());
+        // any kind of action counts
+        let delete = store
+            .insert(&Action::new("b", "s2", Kind::FileDelete, "/f"))
+            .unwrap();
+        assert_eq!(store.latest_for_target("/f").unwrap().unwrap().id, delete);
+        assert!(store.newer_for_target("/f", first).unwrap());
+        assert!(!store.newer_for_target("/f", delete).unwrap());
+        assert!(!store.newer_for_target("/g", other).unwrap());
+        assert_eq!(store.latest_for_target("/g").unwrap().unwrap().id, other);
+    }
+
+    #[test]
+    fn targets_fold_case_only_on_windows() {
+        let (_d, store) = temp_store();
+        let id = store
+            .insert(&Action::new("a", "s", Kind::FileWrite, "C:/Dir/F.txt"))
+            .unwrap();
+        let p = pending(&store, "C:/Dir/F.txt", Some("tu_1"));
+        let latest = store.latest_for_target("c:/dir/f.TXT").unwrap();
+        let newer = store.newer_for_target("c:/dir/f.TXT", id).unwrap();
+        let paired = store
+            .find_pending(Some("s"), Some("tu_1"), "Write", Some("c:/dir/f.TXT"))
+            .unwrap();
+        if cfg!(windows) {
+            assert_eq!(latest.unwrap().id, p);
+            assert!(newer);
+            let paired = paired.unwrap();
+            assert_eq!(paired.id, p);
+            // the stored target keeps its own spelling
+            assert_eq!(paired.target, "C:/Dir/F.txt");
+        } else {
+            assert!(latest.is_none());
+            assert!(!newer);
+            assert!(paired.is_none());
+        }
     }
 
     #[test]

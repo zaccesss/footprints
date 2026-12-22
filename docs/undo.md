@@ -42,6 +42,13 @@ What the undo does depends on the action:
 The restored copy is written beside the file and renamed into place, so the file is never left
 half written. `--json` prints the result as JSON.
 
+When the folder a deleted file lived in is gone too, the undo makes it again. The ledger stores
+modes for files only, so that folder gets the mode the umask gives any new folder, such as `0755`
+under umask `022`. The command line and the MCP server use the umask of the shell that started
+them and always keep owner write and search on the folder. The menu bar app uses its own umask.
+On Linux the folder keeps a set-group-ID bit inherited from its parent. A folder that was private
+before, such as one with mode `0700`, has to be narrowed again by hand.
+
 ## Undo a whole session
 
 ```sh
@@ -53,7 +60,8 @@ footprints undo --session run-bcc287bf
 it simulates the whole session:
 
 - every step must match the disk at that point
-- every pre-image must be in the blob store
+- every pre-image must be in the blob store and read back to its hash (within
+  `FOOTPRINTS_MAX_BLOB_BYTES`)
 - every parent directory must be creatable
 
 A file that replaced a directory is removed before anything is restored under that path. One
@@ -87,6 +95,10 @@ undo refused on purpose. Refusals start with `footprints: refused:` on standard 
 `--force` overrides the conflict check on the command line, but only when the current contents
 can be stored first. Those contents become the pre-image of the undo, so a forced undo can
 itself be undone.
+
+A forced undo of a created file that is already gone has nothing to remove. It says so, marks
+the action undone and records a row that cannot itself be undone, since reversing it would do
+nothing.
 
 `--force` still refuses when the current file is too large to store, a directory or a symlink,
 since overwriting it would destroy it. The [MCP server](mcp.md) and the
@@ -132,9 +144,11 @@ same automatically before it starts.
 | A file over 32 MiB | Not reversible | Its contents are not stored. The size limit is `FOOTPRINTS_MAX_FILE_BYTES` |
 | A symlink created, removed, repointed or replaced by a file | Not reversible | Only regular files are restored, so an undo never deletes what replaced the link |
 | A directory or an extended attribute | Not restored | Only regular files and their mode are stored |
-| A change to a file's mode alone, such as `chmod +x` | Not recorded | The contents did not change |
+| A change to a file's mode or read-only attribute alone, such as `chmod +x` or `attrib +R` | Not recorded | The contents did not change |
 | A file whose name is not valid UTF-8 | Not recorded | The ledger stores paths as UTF-8 |
 | A changed file under a skipped or unreadable directory | Not reversible | It may be moved existing data rather than a new file |
+| A file a shell command made unreadable or left in a folder it locked | Not recorded | It could not be looked at. The command's note names the file. A locked folder is named once with a count of its files |
+| A file the shell hook's snapshot could not read before the command | Not reversible | There was no pre-image. The command's note names the file |
 | The first daemon change to a file without `--snapshot` | Not reversible | There was no pre-image yet |
 | A file moved in while the daemon watched | Not reversible | It may be the only copy of existing data |
 | A Bash call whose snapshot ran out of budget | Not recorded | The snapshot was abandoned so the agent was not held up |
@@ -161,13 +175,35 @@ same automatically before it starts.
   action that stays keeps every stored copy it needs, so pruning never stops it being undone.
   Links to a pruned action, such as `undone by #12`, keep its number. See
   [removing data](data-and-privacy.md#removing-data).
+- The recorded path is fully resolved, so a symlink anywhere in it at undo time means the tree
+  changed after the action was recorded. The undo is refused with exit status 3 and nothing is
+  changed. A folder swapped for a symlink, moved or replaced while the undo runs is refused the
+  same way. So is a file that keeps changing while the undo reads it. A different real folder
+  that sits at the recorded path the whole time is not detected, since only the path was
+  recorded. The undo restores into whatever folder is there.
+- On macOS and Linux an undo only needs to enter the folders above a file, not list them, so it
+  works in a folder it can enter but not list (mode `0311` or a drop folder with mode `0733`). A
+  file in a folder it cannot enter at all is refused with exit status 3, for an edit, a create or
+  a delete and whether the undo is plain, forced or for a whole session. The message names that
+  folder and nothing is changed.
+- A restore that has to make a missing folder stops when the folder above does not allow it (no
+  write permission, a read-only or full disk). The message names that folder and nothing is
+  changed. A single undo exits with status 1. A session undo reports it as the step where it
+  stopped, with exit status 3.
+- Two short gaps remain on macOS and Linux, since no system call makes a folder and opens it in
+  one step or deletes a name only while it still holds a given file. Another process with write
+  access to that folder could swap what is there in that moment. It gains nothing it could not
+  already do to that folder directly.
 
 ## Windows
 
 - An undo fails with "access denied" while another program holds the file open without delete
   sharing, as some editors do. Nothing is changed and the undo can be run again once the file is
   closed.
-- File attributes such as read-only are not restored. Restoring them is
-  [on the roadmap](../ROADMAP.md#next).
+- The read-only attribute is restored with the file. It is the only Windows attribute recorded:
+  hidden, system and archive flags are not. Before each write or delete an undo checks again that
+  no folder above the file has become a symlink or junction. This narrows the window for a folder
+  swapped at that exact moment but does not close it as the folder handle on macOS and Linux
+  does.
 - Paths are compared without regard to case, folding ASCII letters only. The full rules are in
   [how capture works](how-capture-works.md#paths).

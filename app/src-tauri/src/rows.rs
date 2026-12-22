@@ -194,4 +194,144 @@ mod tests {
             "Nothing recorded today."
         );
     }
+
+    /// a finished row of `kind` with no pre-image, for rows the test only lists.
+    fn plain(store: &Store, kind: Kind, target: &str, at: i64) -> i64 {
+        let mut a = Action::new("tester", "s", kind, target);
+        a.time_ms = at;
+        a.reversible = false;
+        store.insert(&a).unwrap()
+    }
+
+    fn by_id(t: &Today, id: i64) -> &Row {
+        t.rows.iter().find(|r| r.id == id).unwrap()
+    }
+
+    #[test]
+    fn states_and_summaries() {
+        let d = tempfile::tempdir().unwrap();
+        let root = footprints::platform::canonical(d.path()).unwrap();
+        let store = Store::open(&root.join("home")).unwrap();
+        let now = footprints::store::now_ms();
+
+        let cmd = plain(&store, Kind::Command, "cargo build", now);
+        let net = plain(&store, Kind::Network, "https://example.org", now);
+        let t = today_from(&store, 0).unwrap();
+        assert_eq!(t.summary, "2 action(s) today, none of them file changes.");
+        for id in [cmd, net] {
+            assert_eq!(by_id(&t, id).state, "not reversible");
+            assert!(!by_id(&t, id).can_undo);
+        }
+
+        let f = root.join("f.txt");
+        fs::write(&f, "after\n").unwrap();
+        let change = record(&store, &f, b"before\n", b"after\n");
+        let mut waiting = Action::new("tester", "s", Kind::FileWrite, "/w.txt");
+        waiting.status = Status::Pending;
+        waiting.reversible = true;
+        let waiting = store.insert(&waiting).unwrap();
+        let lost = plain(&store, Kind::FileDelete, "/big.bin", now);
+        let t = today_from(&store, 0).unwrap();
+        // a pending row and one marked not reversible are file rows too
+        assert_eq!(t.summary, "Agents changed 3 files today.");
+        assert_eq!(by_id(&t, change).state, "can be undone");
+        assert!(by_id(&t, change).can_undo);
+        assert_eq!(by_id(&t, waiting).state, "waiting for the tool");
+        assert!(!by_id(&t, waiting).can_undo);
+        assert_eq!(by_id(&t, lost).state, "not reversible");
+        assert!(!by_id(&t, lost).can_undo);
+        assert_eq!(by_id(&t, change).kind, "file write");
+
+        // one file change reads in the singular and an undo's own row is not counted
+        let d2 = tempfile::tempdir().unwrap();
+        let root2 = footprints::platform::canonical(d2.path()).unwrap();
+        let store2 = Store::open(&root2.join("home")).unwrap();
+        let g = root2.join("g.txt");
+        fs::write(&g, "after\n").unwrap();
+        let one = record(&store2, &g, b"before\n", b"after\n");
+        assert_eq!(
+            today_from(&store2, 0).unwrap().summary,
+            "Agents changed 1 file today."
+        );
+        undo_in(&store2, one).unwrap();
+        let t = today_from(&store2, 0).unwrap();
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.summary, "Agents changed 1 file today.");
+        assert_eq!(by_id(&t, one).state, "undone");
+        assert!(!by_id(&t, one).can_undo);
+    }
+
+    #[test]
+    fn yesterday_is_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(&d.path().join("home")).unwrap();
+        let midnight = start_of_today();
+        plain(&store, Kind::FileWrite, "/old.txt", midnight - 1);
+        let today = plain(&store, Kind::Command, "ls", midnight);
+        let t = today_from(&store, midnight).unwrap();
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.rows[0].id, today);
+        assert_eq!(t.summary, "1 action(s) today, none of them file changes.");
+        // the cut off is the local midnight before now
+        assert!(midnight <= footprints::store::now_ms());
+        assert!(footprints::store::now_ms() - midnight <= 25 * 3_600_000);
+    }
+
+    #[test]
+    fn a_conflict_never_mentions_force() {
+        let d = tempfile::tempdir().unwrap();
+        let root = footprints::platform::canonical(d.path()).unwrap();
+        let store = Store::open(&root.join("home")).unwrap();
+        // the current contents could be stored first, which is where the CLI offers --force
+        let f = root.join("f.txt");
+        fs::write(&f, "someone else\n").unwrap();
+        let a = record(&store, &f, b"before\n", b"after\n");
+        // and a directory in the file's place, where the CLI says --force is not available
+        let g = root.join("g");
+        fs::create_dir(&g).unwrap();
+        let b = record(&store, &g, b"before\n", b"after\n");
+        for id in [a, b] {
+            let err = undo_in(&store, id).unwrap_err().to_string();
+            assert!(err.starts_with("conflict:"), "{err}");
+            assert!(!err.contains("--force"), "{err}");
+            assert!(
+                err.contains("Forcing is only available from the command line"),
+                "{err}"
+            );
+            assert!(err.contains("Nothing was changed"), "{err}");
+        }
+        assert_eq!(fs::read(&f).unwrap(), b"someone else\n");
+        assert!(g.is_dir());
+        assert_eq!(fs::read_dir(&g).unwrap().count(), 0);
+        let t = today_from(&store, 0).unwrap();
+        assert_eq!(t.rows.len(), 2, "a refused undo records nothing");
+        assert!(t.rows.iter().all(|r| r.state == "can be undone"));
+    }
+
+    #[test]
+    fn a_command_or_network_row_cannot_be_undone() {
+        let d = tempfile::tempdir().unwrap();
+        let root = footprints::platform::canonical(d.path()).unwrap();
+        let store = Store::open(&root.join("home")).unwrap();
+        let now = footprints::store::now_ms();
+        // even a row wrongly marked reversible is never offered or undone
+        let mut c = Action::new("tester", "s", Kind::Command, "rm f.txt");
+        c.reversible = true;
+        c.cwd = Some(root.to_string_lossy().into_owned());
+        let cmd = store.insert(&c).unwrap();
+        let net = plain(&store, Kind::Network, "https://example.org", now);
+        fs::write(root.join("f.txt"), "kept\n").unwrap();
+        let t = today_from(&store, 0).unwrap();
+        assert!(t.rows.iter().all(|r| !r.can_undo));
+        let err = undo_in(&store, cmd).unwrap_err().to_string();
+        assert!(err.contains("is a shell command"), "{err}");
+        assert!(err.contains("cannot be undone"), "{err}");
+        let err = undo_in(&store, net).unwrap_err().to_string();
+        assert!(err.contains("is a network call"), "{err}");
+        assert!(err.contains("cannot be undone"), "{err}");
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"kept\n");
+        let t = today_from(&store, 0).unwrap();
+        assert_eq!(t.rows.len(), 2, "a refused undo records nothing");
+        assert!(t.rows.iter().all(|r| r.state == "not reversible"));
+    }
 }

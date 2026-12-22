@@ -28,7 +28,7 @@ This code of conduct applies to every interaction in this repository on GitHub.
 
 ## Full policy
 
-> [!TIP]
+> [!NOTE]
 > This is the short version. The full code of conduct, the Contributor Covenant adopted in full,
 > is in [zaccesss/code-of-conduct](https://github.com/zaccesss/code-of-conduct) and on
 > [isaacadjei.me/code-of-conduct](https://isaacadjei.me/code-of-conduct). This file takes

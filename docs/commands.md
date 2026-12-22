@@ -14,6 +14,7 @@ Every subcommand and flag of `footprints` 0.4.0, taken from its own `--help` out
 - [recover](#recover)
 - [prune](#prune)
 - [import](#import)
+- [budget](#budget)
 - [export](#export)
 - [run](#run)
 - [daemon](#daemon)
@@ -41,13 +42,14 @@ Commands:
   undo     restore a file's pre-image or delete a file the agent created
   export   export the ledger in another format
   hook     agent hook adapter: reads a hook payload as JSON on standard input
-  install  print the configuration that connects an agent to footprints
+  install  add the hooks that connect an agent to footprints, after showing the change and asking
   run      run any command and record every file it creates, changes or deletes
   mcp      serve the ledger to agents as an MCP server over stdio
   daemon   record changes made by any process under the given roots, until stopped
   recover  record the changes of a `footprints run` that was killed before it could
   prune    remove old actions and the stored file copies only they use
   import   restore the actions in an archive made by `footprints prune`
+  budget   keep the data folder within a size by pruning the oldest actions automatically
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -62,10 +64,10 @@ Options:
 ```
 
 `--no-color` is accepted by every subcommand. Colour is also off when `NO_COLOR` is set to any
-value, when `TERM=dumb` and whenever standard output is not a terminal. `CLICOLOR_FORCE` set to
-any value other than `0` turns colour on even through a pipe, unless `NO_COLOR` or `--no-color`
-turns it off. The colours used and
-what carries the meaning without them are in [ACCESSIBILITY.md](../ACCESSIBILITY.md).
+non-empty value, when `TERM=dumb` and whenever standard output is not a terminal.
+`CLICOLOR_FORCE` set to any non-empty value other than `0` turns colour on even through a pipe
+or with `TERM=dumb`, unless `NO_COLOR` or `--no-color` turns it off. The colours used and what
+carries the meaning without them are in [ACCESSIBILITY.md](../ACCESSIBILITY.md).
 
 ## Exit statuses
 
@@ -74,7 +76,7 @@ what carries the meaning without them are in [ACCESSIBILITY.md](../ACCESSIBILITY
 | 0 | Success |
 | 1 | An error. The message starts with `footprints: error:` |
 | 2 | A usage error, such as an unknown flag |
-| 3 | An undo, prune or import refused on purpose, such as an undo conflict or a prune while the ledger is in use. The message starts with `footprints: refused:` |
+| 3 | An undo, prune, import, install or budget change refused on purpose, such as an undo conflict, a prune while the ledger is in use, an install with no terminal to ask at or a `budget.json` that is a folder. The message starts with `footprints: refused:` |
 
 Two commands differ. `footprints run` exits with the child's own status once the child has
 started, so a 1 or a 3 there may come from the child. `footprints hook` always exits 0, so a
@@ -191,6 +193,10 @@ $ footprints diff 5
 
 Every line starts with `+`, `-`, a space or `@@`, so the diff reads the same without colour.
 
+Control characters in file names and contents are shown as visible escapes such as `\x1b` or
+`\u{202e}`. Tabs are kept. A Windows CRLF line ending shows as a plain line end and a lone
+carriage return shows as `\r`.
+
 ## undo
 
 ```console
@@ -302,7 +308,18 @@ Nothing was changed. Run again with --yes to prune. The pruned actions then go t
 ```
 
 The ledger figure is an estimate; the file copies are counted exactly. With `--yes` the same
-summary starts with `Pruned` and ends with where the archive went. `--json` prints the plan and
+summary starts with `Pruned` and ends with where the archive went.
+
+With `--yes` the archive is built while hooks and other commands keep recording. The ledger is
+held alone only for the final step that deletes. When an action the prune planned to remove
+changed meanwhile, it refuses with exit status 3:
+
+```text
+footprints: refused: the ledger changed while the archive was being built, so nothing was pruned. Run the command again
+```
+
+When `FOOTPRINTS_MAX_BLOB_BYTES` is smaller than a command's file list the prune needs, it
+refuses with exit status 3, names the action and changes nothing. `--json` prints the plan and
 the result as JSON. The archive format, what is always kept and how to restore are in
 [removing data](data-and-privacy.md#removing-data).
 
@@ -312,7 +329,13 @@ the result as JSON. The archive format, what is always kept and how to restore a
 $ footprints import --help
 restore the actions in an archive made by `footprints prune`
 
-Every action keeps its original id. The archive is read and left as it is. Import refuses when an id in the archive is already in the ledger, which means it was restored before.
+Every action keeps its original id. The archive is read and left as it is.
+
+Import stops if an id is already in the ledger. Every action there means it was restored.
+
+Only some of them there means it was restored and then partly pruned, so keep it.
+
+A different action at an id means the archive cannot go into this ledger, so keep it.
 
 Usage: footprints import [OPTIONS] <ARCHIVE>
 
@@ -335,6 +358,99 @@ Options:
 $ footprints import ~/Desktop/footprints-pruned-2026-11-05-1
 restored 5 action(s) in 2 session(s) and 5 stored file copy(ies) from /Users/me/Desktop/footprints-pruned-2026-11-05-1
 ```
+
+When the restored actions name file copies that neither the archive nor the ledger holds, import
+adds a line such as this one. File copies named in a restored command's file list count too.
+Import copies only the file copies its actions use.
+
+```text
+1 file copy(ies) named by these actions are in neither the archive nor the ledger, so the changes that need them cannot be undone
+```
+
+Every action keeps its id, so an id already in the ledger stops the import with exit 3 and one of
+three messages. When a different action holds one of the archive's ids, the archive cannot go
+into this ledger. That happens in a ledger whose ids are behind the archive's, such as a new data
+directory that recorded something before the import. This message comes first when it applies:
+
+```text
+action #N in the archive cannot be restored here, since this ledger already has a different action with that id. Nothing was imported, so keep the archive
+```
+
+When only some of the archive's actions are there, the archive was restored and then partly
+pruned again, by session, agent, age or size. `#N` is the first one missing. The archive is then
+the only copy of the missing actions unless that later prune kept an archive too:
+
+```text
+action #N in the archive is not in this ledger though others are, so the archive was restored before and then partly pruned. Nothing was imported, so keep the archive
+```
+
+When every action in the archive is there as the same action, the archive is restored already:
+
+```text
+action #N is already in the ledger, so this archive looks restored already. Nothing was imported
+```
+
+"The same action" is judged by what is fixed when an action is recorded: its kind, agent, session,
+target, start time and parent. An action undone since it was restored is still the same action.
+
+Only one import runs at a time. A second one started meanwhile is refused with exit 3 and can be
+run again once the first has finished.
+
+Import checks the whole archive before it writes anything. It refuses it with exit 3 when:
+
+- the folder is the data directory itself
+- the archive uses a ledger schema this version cannot read
+- an id is outside 1 to 2^40 or appears twice
+- a change does not come after its command or its command is not in the archive
+- a row names a staging folder
+- a file copy hash is malformed
+- a row is dated more than 10 minutes after this machine's clock, with a note that the clock here
+  is probably behind
+- a pending call is less than a day old
+- the `ledger.db` or a blob is a link or not a regular file
+- a blob folder is a link
+- a blob does not match its name or expands past `FOOTPRINTS_MAX_BLOB_BYTES`
+- a command's file list (a manifest in the message) is one this version cannot read
+
+A folder with no `ledger.db` is not an archive and exits 1.
+
+When the ledger's own copy of a file list is damaged, import reads the archive's checked copy and
+puts it in place of the damaged one. If the archive has no copy, import refuses with exit 3 and
+imports nothing. If putting the archive's copy in place fails, import refuses with exit 3, names
+the ledger's copy and gives the error. A ledger copy that is only over `FOOTPRINTS_MAX_BLOB_BYTES`
+is never replaced: import refuses with exit 3 and says to raise the limit. A file copy made before
+a later failure is kept until the same archive is imported, since another action may already use
+it.
+
+## budget
+
+```console
+$ footprints budget --help
+keep the data folder within a size by pruning the oldest actions automatically
+
+`footprints budget <SIZE>` sets the budget and shows what the next check would prune; it prunes nothing itself. `footprints budget` shows the budget, the data folder's size and what the last check did. `footprints budget off` turns it off. The check runs at most once a day, after a run, recover, daemon, log, show, diff or undo that footprints itself completed. A run counts whatever the exit status of the command it wrapped. The check prunes the oldest actions first and only those that finished more than 24 hours ago, into one archive in the Trash that `footprints import` restores. It skips while another footprints process has the ledger open and holds back for 24 hours after an import. There is no timer and the budget is not offered over MCP.
+
+Usage: footprints budget [SIZE | off] [--json]
+
+Arguments:
+  [SIZE]
+          a size such as 500MB or 2GiB; `off` removes the budget
+
+Options:
+      --json
+          print JSON instead of text
+
+      --no-color
+          never print colour, even on a terminal (NO_COLOR is also respected)
+
+  -h, --help
+          Print help (see a summary with '-h')
+```
+
+`<SIZE>` takes the same units as `prune --max-size`. When `locks/budget.lock` cannot be opened,
+`budget off` and `budget <size>` refuse with exit status 3 and name the file. How the check
+works, when it skips and how to get back what it pruned are in
+[an automatic size budget](data-and-privacy.md#an-automatic-size-budget).
 
 ## export
 
@@ -416,7 +532,7 @@ daemon records and what it can undo is in [the daemon](how-capture-works.md#the-
 
 ```console
 $ footprints hook --help
-footprints: hook error: agent hook adapter: reads a hook payload as JSON on standard input
+agent hook adapter: reads a hook payload as JSON on standard input
 
 Usage: footprints hook [OPTIONS] <COMMAND>
 
@@ -436,9 +552,10 @@ Options:
 run by an agent, never by hand: each reads one hook payload as JSON on standard input. The
 default agent names are `claude-code`, `cursor`, `codex` and `gemini-cli`.
 
-The hook commands always exit 0, help included. Their help text therefore goes to standard
-error after a `footprints: hook error:` prefix. That is the same path any bad hook argument
-takes, so a typo in an agent's settings never blocks the agent.
+The hook commands always exit 0. `footprints hook --help`, `footprints hook pre --help` and
+`footprints hook post --help` print their help on standard output and exit at once without
+reading a payload. A bad hook argument is one line on standard error after a
+`footprints: hook error:` prefix, so a typo in an agent's settings never blocks the agent.
 
 What each agent's hook prints on standard output:
 
@@ -453,7 +570,7 @@ What each agent's hook prints on standard output:
 
 ```console
 $ footprints install --help
-print the configuration that connects an agent to footprints
+add the hooks that connect an agent to footprints, after showing the change and asking
 
 Usage: footprints install [OPTIONS] <COMMAND>
 
@@ -469,17 +586,132 @@ Options:
   -h, --help      Print help
 ```
 
-Each target takes `--print`, described as "print the snippet (the only mode in this version;
-nothing is written)". Without `--print` the command exits 1 and names the file to merge the
-snippet into. Footprints never edits agent settings itself. A version that writes the block
-after showing the change and asking is [on the roadmap](../ROADMAP.md#next).
+Every target takes the same flags:
 
-| Command | Prints | Merge into | Same as |
+```console
+$ footprints install claude-code --help
+Claude Code hooks for settings.json
+
+Usage: footprints install claude-code [OPTIONS]
+
+Options:
+      --no-color     never print colour, even on a terminal (NO_COLOR is also respected)
+      --print        print the hooks snippet and change nothing
+      --project      change the settings file in the current folder instead of the user-level one
+      --file <PATH>  change this settings file instead
+  -y, --yes          write the change without asking
+      --uninstall    remove the footprints hooks instead of adding them
+  -h, --help         Print help
+```
+
+```console
+$ footprints install cursor --help
+Cursor hooks for hooks.json
+
+Usage: footprints install cursor [OPTIONS]
+
+Options:
+      --no-color     never print colour, even on a terminal (NO_COLOR is also respected)
+      --print        print the hooks snippet and change nothing
+      --project      change the settings file in the current folder instead of the user-level one
+      --file <PATH>  change this settings file instead
+  -y, --yes          write the change without asking
+      --uninstall    remove the footprints hooks instead of adding them
+  -h, --help         Print help
+```
+
+```console
+$ footprints install codex --help
+OpenAI Codex CLI hooks for hooks.json
+
+Usage: footprints install codex [OPTIONS]
+
+Options:
+      --no-color     never print colour, even on a terminal (NO_COLOR is also respected)
+      --print        print the hooks snippet and change nothing
+      --project      change the settings file in the current folder instead of the user-level one
+      --file <PATH>  change this settings file instead
+  -y, --yes          write the change without asking
+      --uninstall    remove the footprints hooks instead of adding them
+  -h, --help         Print help
+```
+
+```console
+$ footprints install gemini --help
+Gemini CLI hooks for settings.json
+
+Usage: footprints install gemini [OPTIONS]
+
+Options:
+      --no-color     never print colour, even on a terminal (NO_COLOR is also respected)
+      --print        print the hooks snippet and change nothing
+      --project      change the settings file in the current folder instead of the user-level one
+      --file <PATH>  change this settings file instead
+  -y, --yes          write the change without asking
+      --uninstall    remove the footprints hooks instead of adding them
+  -h, --help         Print help
+```
+
+Bare `footprints install <agent>` shows the change to the agent's settings file as a unified diff
+on standard error, then asks `Write this change to <path>? [y/N]`. Only `y` or `yes` writes.
+Anything else, an empty line or the end of input prints `Nothing was written.` and exits 0. With
+standard input not a terminal and no `--yes` it shows the diff and exits 3. With `--yes` the diff
+goes to standard output and the change is written without asking. A file that already holds the
+hooks is left alone and the command exits 0. Before writing, the original is kept as
+`<name>.footprints-backup-<YYYYMMDD-HHMMSS>` beside it. `--uninstall` removes only the Footprints
+entries, with the same diff, question and backup. `--print` prints the snippet and changes
+nothing.
+
+A settings folder or file that `install` creates gets the mode the umask of the shell that
+started it gives a new folder or file, such as `0755` and `0644` under umask `022`. An existing
+file keeps its mode and so does its backup.
+
+It refuses with exit 3 and writes nothing when the file:
+
+- is not valid JSON (comments and trailing commas included)
+- is read-only or sits in a folder that cannot be written
+- is a link that cannot be followed
+- is not UTF-8
+- is larger than 4 MiB
+- changes while the command runs
+
+An entry counts as a Footprints entry when its command is `footprints hook pre` or
+`footprints hook post`. `footprints` (or `footprints.exe`) can be named alone or by a path.
+`--from <agent>` and `--agent <name>` can appear anywhere after `hook`. Quotes group words. Outside
+quotes a backslash before a space or a tab stands for that one character, so
+`/Users/a/My\ Tools/footprints` (the form macOS Terminal gives a dragged-in file) is one path. Every
+other backslash stays as written, so Windows paths work quoted or not. That includes a backslash
+before a quote, which `sh` would read as an escaped quote:
+`C:\"Program Files"\footprints\footprints.exe` reads the way `cmd.exe` reads it. Two backslashes in
+a row escape nothing, so white space after them still splits words, as it does in `sh` and
+`cmd.exe`. Anything else is left alone, such as a command chained to a Footprints hook with `&&` or
+one where an unquoted `#` at the start of a word begins a shell comment (`--agent #x`).
+
+A reinstall refreshes each Footprints entry from the current example. It keeps the program the
+entry names (such as a full path, quotes included) and any `--agent <name>`, which goes at the
+end of the command. An entry already in that form is left exactly as it is. A Footprints entry
+added to a hook takes both from the Footprints command in that hook's mixed group, a group that
+also runs another tool's command, when there is one. Otherwise it takes them from the first
+Footprints command in the file, in the order the file is written, hooks that `install` does not
+manage included. A hook name written twice counts where it last appears, since that copy is the
+one the agent reads. With no Footprints command in the file the entry is added as the example
+shows it.
+
+When a Footprints command in the file runs its program from an absolute path with nothing there,
+`install` prints one warning per path on standard error. The warning names the file and says the
+hooks that use the path cannot start until the path is edited or the hooks are removed with
+`--uninstall` and installed again. A leading `~/` outside quotes is read as the home folder. Only a
+path that is absolute on this system is checked, so a bare `footprints`, a relative path or
+`C:\tools\footprints.exe` read on macOS gives no warning. The warning shows with `--yes`, beside the
+prompt and when the file already holds the hooks. It changes neither the file nor the exit status.
+`--print` and `--uninstall` never show it.
+
+| Target | Default file | With `--project` | `--print` prints the same as |
 | --- | --- | --- | --- |
-| `footprints install claude-code --print` | Claude Code hooks | `~/.claude/settings.json` or `.claude/settings.json` | [`hooks/claude-code/settings.example.json`](../hooks/claude-code/settings.example.json) |
-| `footprints install cursor --print` | Cursor hooks | `~/.cursor/hooks.json` or `.cursor/hooks.json` | [`hooks/cursor/hooks.example.json`](../hooks/cursor/hooks.example.json) |
-| `footprints install codex --print` | Codex CLI hooks | `~/.codex/hooks.json` or `.codex/hooks.json` | [`hooks/codex/hooks.example.json`](../hooks/codex/hooks.example.json) |
-| `footprints install gemini --print` | Gemini CLI hooks | `~/.gemini/settings.json` or `.gemini/settings.json` | [`hooks/gemini-cli/settings.example.json`](../hooks/gemini-cli/settings.example.json) |
+| `claude-code` | `settings.json` in `CLAUDE_CONFIG_DIR` when that is set, otherwise `~/.claude/settings.json` | `.claude/settings.json` | [`hooks/claude-code/settings.example.json`](../hooks/claude-code/settings.example.json) |
+| `cursor` | `~/.cursor/hooks.json`. Windows has none, so use `--project` or `--file` there | `.cursor/hooks.json` | [`hooks/cursor/hooks.example.json`](../hooks/cursor/hooks.example.json) |
+| `codex` | `hooks.json` in `CODEX_HOME` when that is set, otherwise `~/.codex/hooks.json` | `.codex/hooks.json` | [`hooks/codex/hooks.example.json`](../hooks/codex/hooks.example.json) |
+| `gemini` | `.gemini/settings.json` in `GEMINI_CLI_HOME` when that is set, otherwise `~/.gemini/settings.json` | `.gemini/settings.json` | [`hooks/gemini-cli/settings.example.json`](../hooks/gemini-cli/settings.example.json) |
 
 The full output of each is on [its agent page](agents/README.md).
 
@@ -505,9 +737,10 @@ The tools it offers and how to register it are in [MCP server](mcp.md).
 | `FOOTPRINTS_HOME` | `~/.local/share/footprints` on macOS and Linux, `%LOCALAPPDATA%\footprints` on Windows | The data directory |
 | `FOOTPRINTS_MAX_FILE_BYTES` | `33554432` (32 MiB) | Files above this are recorded but not stored |
 | `FOOTPRINTS_MAX_FILES` | `10000` | The most files one snapshot walks |
+| `FOOTPRINTS_MAX_BLOB_BYTES` | 8 times the larger of `FOOTPRINTS_MAX_FILE_BYTES` and 32 MiB (`268435456`, 256 MiB, by default) | The most a stored file copy may expand to when it is read. Import refuses an archive whose actions use a larger one |
 | `FOOTPRINTS_SNAPSHOT_BUDGET_BYTES` | `268435456` (256 MiB) | The most new content one Bash hook snapshot reads |
 | `FOOTPRINTS_SNAPSHOT_SECONDS` | `10` | The longest one Bash hook snapshot runs |
 | `FOOTPRINTS_TRASH_DIR` | unset | A folder that `footprints prune` moves its archives into instead of the system Trash |
-| `NO_COLOR` | unset | Any value turns colour off |
-| `CLICOLOR_FORCE` | unset | Any value other than `0` turns colour on through a pipe. `NO_COLOR` and `--no-color` still win |
+| `NO_COLOR` | unset | Any non-empty value turns colour off |
+| `CLICOLOR_FORCE` | unset | Any non-empty value other than `0` turns colour on through a pipe. `NO_COLOR` and `--no-color` still win |
 | `FOOTPRINTS_SESSION` | set by `footprints run` | The session name, given to the wrapped command |

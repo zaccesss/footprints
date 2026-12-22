@@ -1,24 +1,27 @@
 # Accessibility
 
-Footprints is a command-line tool with a small optional menu bar app. Its output is what people read when something has gone wrong
-with their files, so it has to be clear without colour, at any font size and through a screen
-reader.
+Footprints is a command-line tool with a small optional menu bar app. Its output is what people
+read when something has gone wrong with their files, so it has to be clear without colour, at
+any font size and through a screen reader.
 
 ## The promise
 
 - **Words carry the meaning, never colour alone.** The `STATE` column says `reversible`,
   `not reversible`, `pending` or `undone` in words. Diff lines start with `+` or `-`. Refusals
   start with `footprints: refused:` and errors with `footprints: error:`.
-- **Colour is optional.** Colour is only used when standard output is a terminal. It is turned off
-  by `NO_COLOR` set to any value (see [no-color.org](https://no-color.org)), by `TERM=dumb` and by
-  the `--no-color` flag on every command. Piped and redirected output never has escape codes
-  unless `CLICOLOR_FORCE` asks for them.
+- **Colour is optional.** Colour is used on a terminal. Elsewhere it is used only when
+  `CLICOLOR_FORCE` asks for it. `NO_COLOR` set to any non-empty value (see
+  [no-color.org](https://no-color.org)) and the `--no-color` flag on every command always turn it
+  off. `TERM=dumb` turns it off unless `CLICOLOR_FORCE` is set. Piped and redirected output never
+  has escape codes unless `CLICOLOR_FORCE` asks for them.
 - **Plain characters only.** Tables are aligned with spaces. There are no box-drawing characters,
   emoji, spinners or progress bars, so a braille display or a screen reader's line mode reads each
   row in order.
-- **Nothing moves.** No output animates or redraws itself. No command waits for a key press.
-- **Machine-readable output.** `log`, `show`, `undo`, `prune` and `import` take `--json` for
-  anyone who prefers their own viewer or a script.
+- **Nothing moves.** No output animates or redraws itself. The only question any command asks
+  is the `[y/N]` of `footprints install` before it writes. It is answered with a typed line and
+  `--yes` skips it.
+- **Machine-readable output.** `log`, `show`, `undo`, `prune`, `import` and `budget` take `--json`
+  for anyone who prefers their own viewer or a script.
 - **Nothing is removed without a plain warning.** `footprints prune` prints what it would remove
   as sentences and one aligned table. It changes nothing until it is run again with `--yes`.
 
@@ -70,8 +73,8 @@ shade and contrast.
 ## The mark
 
 The Footprints mark is two filled steps and a hollow one in a diagonal trail. The hollow step is
-the one that can be taken back. Its shape carries the meaning, so it still reads in one colour,
-and `assets/footprints-mono.svg` uses the text colour only.
+the one that can be taken back. Its shape carries the meaning, so it still reads in one colour.
+`assets/footprints-mono.svg` uses the text colour only.
 
 | Part | Light mode | Dark mode |
 | --- | --- | --- |

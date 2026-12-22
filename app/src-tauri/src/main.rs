@@ -106,3 +106,18 @@ fn main() {
         .run(tauri::generate_context!())
         .expect("the Footprints app failed to start");
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_tray_icon_decodes() {
+        let icon = super::tray_icon().unwrap();
+        assert!(icon.width() > 0 && icon.height() > 0);
+        // a square mark, four bytes a pixel
+        assert_eq!(icon.width(), icon.height());
+        assert_eq!(
+            icon.rgba().len(),
+            icon.width() as usize * icon.height() as usize * 4
+        );
+    }
+}

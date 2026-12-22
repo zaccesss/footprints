@@ -6,9 +6,13 @@ A short, clear description of the change in your own words.
 
 - [ ] Ledger or blob store (`src/store.rs`, `src/blob.rs`)
 - [ ] Capture (`src/hook.rs`, `src/run.rs`, `src/snapshot.rs`)
+- [ ] Daemon and platform code (`src/daemon.rs`, `src/platform.rs`, `src/signals.rs`)
 - [ ] Undo (`src/undo.rs`)
+- [ ] Prune, import or the size budget (`src/prune.rs`, `src/budget.rs`)
+- [ ] Install (`src/install.rs`, `hooks/`)
 - [ ] Output, diff or export (`src/output.rs`, `src/diff.rs`, `src/export.rs`)
 - [ ] MCP server (`src/mcp.rs`)
+- [ ] Menu bar app or packaging (`app/`, `packaging/`)
 - [ ] Docs, CI or templates
 
 ## Related issue
@@ -32,7 +36,7 @@ If you ticked Assisted or Generated, say which parts and how you checked them:
 ## Checklist
 
 - [ ] The change is focused and does one thing.
-- [ ] `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
+- [ ] `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked --no-fail-fast` pass.
 - [ ] A change to capture or undo has a test that checks the restored bytes.
 - [ ] Tests use temporary directories and a temporary `FOOTPRINTS_HOME` only.
 - [ ] Output still reads correctly with `NO_COLOR=1`.
