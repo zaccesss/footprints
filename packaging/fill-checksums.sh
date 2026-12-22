@@ -5,8 +5,8 @@ set -euo pipefail
 # the .sha256 files attached to a release, writing the finished files to an output folder so the
 # templates in this repository keep their placeholders.
 #
-#   packaging/fill-checksums.sh v0.2.0 /path/to/output
-#   packaging/fill-checksums.sh v0.2.0 /path/to/output /folder/of/sha256/files
+#   packaging/fill-checksums.sh vX.Y.Z /path/to/output
+#   packaging/fill-checksums.sh vX.Y.Z /path/to/output /folder/of/sha256/files
 #
 # needs the GitHub CLI, logged in to an account that can read zaccesss/footprints, unless a
 # folder of .sha256 files is given as the third argument. The release workflow passes the files
@@ -52,9 +52,17 @@ for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-mus
         *windows*) file="footprints-$tag-$target.zip.sha256" ;;
         *) file="footprints-$tag-$target.tar.gz.sha256" ;;
     esac
-    sum="$(awk '{print $1}' "$sums/$file")"
-    if [ "${#sum}" -ne 64 ]; then
-        printf 'No 64 character sum in %s\n' "$file" >&2
+    if [ ! -f "$sums/$file" ]; then
+        printf 'No %s in %s\n' "$file" "$sums" >&2
+        exit 1
+    fi
+    # the first field of the first line, without the carriage return a file written on Windows
+    # ends with. Only 64 lower case hex characters reach sed, so nothing in the file can be read
+    # as part of a sed expression. The class is spelt out because a range can take in upper case
+    # letters in some locales
+    sum="$(awk 'NR == 1 { print $1 }' "$sums/$file" | tr -d '\r')"
+    if ! [[ "$sum" =~ ^[0123456789abcdef]{64}$ ]]; then
+        printf 'No 64 character lower case hex sum in %s\n' "$file" >&2
         exit 1
     fi
     # the placeholder is the target triple in upper case with hyphens as underscores
@@ -63,10 +71,11 @@ for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-mus
         *windows*)
             # winget manifests carry the sum in upper case, as winget's own tools write it
             upper="$(printf '%s' "$sum" | tr 'a-f' 'A-F')"
-            sed -i.bak "s/$placeholder/$upper/" "$out/winget/$installer"
+            # anchored to the key so the header comment naming the placeholder stays as it is
+            sed -i.bak "s/: $placeholder\$/: $upper/" "$out/winget/$installer"
             rm -f "$out/winget/$installer.bak" ;;
         *)
-            sed -i.bak "s/$placeholder/$sum/" "$out/homebrew/footprints.rb"
+            sed -i.bak "s/\"$placeholder\"/\"$sum\"/" "$out/homebrew/footprints.rb"
             rm -f "$out/homebrew/footprints.rb.bak" ;;
     esac
 done

@@ -37,10 +37,12 @@ Personalisation, Taskbar, Other system tray icons does the same.
 
 ## A ledger in another folder
 
-An app started from the Dock, the Start menu or a Linux app launcher does not read a shell
-profile, so a `FOOTPRINTS_HOME` exported only in `~/.zshrc` or `~/.bashrc` never reaches it. The
-app then shows the default ledger, which may be empty. Set the variable where the desktop session
-reads it:
+> [!NOTE]
+> An app started from the Dock, the Start menu or a Linux app launcher does not read a shell
+> profile, so a `FOOTPRINTS_HOME` exported only in `~/.zshrc` or `~/.bashrc` never reaches it.
+> The app then shows the default ledger, which may be empty.
+
+Set the variable where the desktop session reads it:
 
 | Platform | Where |
 | --- | --- |
@@ -139,7 +141,8 @@ The icon needs a panel that shows AppIndicator icons:
 | GNOME elsewhere (Fedora, Debian, Arch) | Install the AppIndicator extension (`gnome-shell-extension-appindicator` on Fedora and Debian), log out and in, then turn it on in the Extensions app |
 | KDE Plasma, Xfce, Cinnamon, MATE and Budgie | Nothing. They show AppIndicator icons natively |
 
-Without one the app still runs, but no icon appears and there is no way to open the window.
+> [!IMPORTANT]
+> Without one the app still runs, but no icon appears and there is no way to open the window.
 
 ## Start it at login
 

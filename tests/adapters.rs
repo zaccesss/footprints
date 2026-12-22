@@ -375,26 +375,59 @@ fn gemini_web_tools_are_network_calls() {
 #[test]
 fn every_install_snippet_is_valid_json_and_only_prints() {
     let env = Env::new();
-    for (agent, check) in [
-        ("cursor", "/hooks/beforeShellExecution/0/command"),
-        ("codex", "/hooks/PreToolUse/0/hooks/0/command"),
-        ("gemini", "/hooks/BeforeTool/0/hooks/0/command"),
-        ("claude-code", "/hooks/PreToolUse/0/hooks/0/command"),
+    let home = tempfile::tempdir().unwrap();
+    for (agent, check, snippet) in [
+        (
+            "cursor",
+            "/hooks/beforeShellExecution/0/command",
+            footprints::CURSOR_HOOKS,
+        ),
+        (
+            "codex",
+            "/hooks/PreToolUse/0/hooks/0/command",
+            footprints::CODEX_HOOKS,
+        ),
+        (
+            "gemini",
+            "/hooks/BeforeTool/0/hooks/0/command",
+            footprints::GEMINI_SETTINGS,
+        ),
+        (
+            "claude-code",
+            "/hooks/PreToolUse/0/hooks/0/command",
+            footprints::CLAUDE_CODE_SETTINGS,
+        ),
     ] {
-        let out = env.ok(&["install", agent, "--print"]);
-        let v: Value = serde_json::from_str(&out).unwrap();
+        let run = |args: &[&str]| {
+            env.cmd()
+                .args(args)
+                .env("HOME", home.path())
+                .env("USERPROFILE", home.path())
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("CODEX_HOME")
+                .env_remove("GEMINI_CLI_HOME")
+                .output()
+                .unwrap()
+        };
+        let out = run(&["install", agent, "--print"]);
+        assert!(out.status.success());
+        assert_eq!(out.stdout, snippet.as_bytes(), "{agent}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
         let cmd = v.pointer(check).and_then(Value::as_str).unwrap();
         assert!(cmd.starts_with("footprints hook pre"), "{agent}: {cmd}");
-        let refused = env.run(&["install", agent]);
-        assert!(
-            !refused.status.success(),
-            "{agent} without --print must refuse"
-        );
+        // without a terminal and without --yes the bare command shows the change and refuses
+        let refused = run(&["install", agent]);
+        assert_eq!(refused.status.code(), Some(3), "{agent}");
     }
     assert_eq!(
         fs::read_dir(env.dir()).unwrap().count(),
         0,
         "nothing is written"
+    );
+    assert_eq!(
+        fs::read_dir(home.path()).unwrap().count(),
+        0,
+        "nothing is written in the home folder"
     );
 }
 
@@ -551,4 +584,462 @@ fn windows_spellings_of_one_file_pair_into_one_entry() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["status"], "recorded");
     assert_eq!(rows[0]["reversible"], true);
+}
+
+// failures, argument lists and pairing without a call id
+
+#[test]
+fn cursor_failure_hook_records_the_error_message() {
+    let env = Env::new();
+    let f = env.path("plan.md");
+    fs::write(&f, "one\n").unwrap();
+    let tool = |event: &str, extra: Value| {
+        let mut v = cursor(
+            &env,
+            event,
+            json!({
+                "tool_name": "Write",
+                "tool_input": { "file_path": f, "content": "one two\n" },
+                "tool_use_id": "tu_cf",
+                "cwd": env.dir(),
+            }),
+        );
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        v
+    };
+    hook(&env, "cursor", "pre", &tool("preToolUse", json!({})));
+    fs::write(&f, "on").unwrap();
+    let reply = hook(
+        &env,
+        "cursor",
+        "post",
+        &tool(
+            "postToolUseFailure",
+            json!({ "error_message": "disk quota exceeded", "failure_type": "error" }),
+        ),
+    );
+    assert_eq!(reply, "");
+    let a = env.find("file_write", &f);
+    assert_eq!(a["agent"], "cursor");
+    assert_eq!(a["status"], "recorded");
+    assert!(
+        a["note"]
+            .as_str()
+            .unwrap()
+            .contains("the tool call failed: disk quota exceeded"),
+        "{a}"
+    );
+    env.ok(&["undo", &id(&a)]);
+    assert_eq!(fs::read(&f).unwrap(), b"one\n");
+}
+
+#[test]
+fn gemini_string_error_is_noted() {
+    let env = Env::new();
+    let input = json!({ "query": "footprints undo" });
+    hook(
+        &env,
+        "gemini",
+        "pre",
+        &gemini(&env, "BeforeTool", "google_web_search", input.clone(), None),
+    );
+    hook(
+        &env,
+        "gemini",
+        "post",
+        &gemini(
+            &env,
+            "AfterTool",
+            "google_web_search",
+            input,
+            Some(json!({ "error": "search quota exceeded" })),
+        ),
+    );
+    let log = env.log();
+    assert_eq!(log.len(), 1, "{log:?}");
+    let note = log[0]["note"].as_str().unwrap();
+    assert!(
+        note.contains("the tool call failed: search quota exceeded"),
+        "{note}"
+    );
+}
+
+#[test]
+fn codex_command_as_an_argument_list_is_joined() {
+    let env = Env::new();
+    let input = json!({ "command": ["bash", "-lc", "echo hi > out.txt"] });
+    hook(
+        &env,
+        "codex",
+        "pre",
+        &codex(&env, "PreToolUse", "Bash", input.clone(), "call_argv"),
+    );
+    fs::write(env.path("out.txt"), "hi\n").unwrap();
+    hook(
+        &env,
+        "codex",
+        "post",
+        &codex(&env, "PostToolUse", "Bash", input, "call_argv"),
+    );
+    let log = env.log();
+    let cmds: Vec<&Value> = log.iter().filter(|a| a["kind"] == "command").collect();
+    assert_eq!(cmds.len(), 1, "the pre and post hooks pair: {log:?}");
+    assert_eq!(cmds[0]["target"], "bash -lc 'echo hi > out.txt'");
+    assert_eq!(cmds[0]["status"], "recorded");
+    let made = env.find("file_create", &env.path("out.txt"));
+    assert_eq!(made["parent_id"], cmds[0]["id"]);
+    env.ok(&["undo", &id(&made)]);
+    assert!(!env.path("out.txt").exists());
+}
+
+#[test]
+fn gemini_replace_with_allow_multiple_restores_bytes() {
+    let env = Env::new();
+    let f = env.path("names.txt");
+    fs::write(&f, "old, old and old\n").unwrap();
+    let input = json!({
+        "file_path": f,
+        "old_string": "old",
+        "new_string": "new",
+        "allow_multiple": true
+    });
+    hook(
+        &env,
+        "gemini",
+        "pre",
+        &gemini(&env, "BeforeTool", "replace", input.clone(), None),
+    );
+    fs::write(&f, "new, new and new\n").unwrap();
+    hook(
+        &env,
+        "gemini",
+        "post",
+        &gemini(&env, "AfterTool", "replace", input, Some(json!({}))),
+    );
+    let a = env.find("file_write", &f);
+    assert_eq!(a["reversible"], true, "{a}");
+    env.ok(&["undo", &id(&a)]);
+    assert_eq!(fs::read(&f).unwrap(), b"old, old and old\n");
+}
+
+#[test]
+fn gemini_replace_with_an_ambiguous_old_string_is_not_paired() {
+    let env = Env::new();
+    let f = env.path("twice.txt");
+    fs::write(&f, "x = 1\nx = 1\n").unwrap();
+    // without allow_multiple the old text must occur once, so this pre-image proves nothing
+    let input = json!({ "file_path": f, "old_string": "x = 1", "new_string": "x = 2" });
+    hook(
+        &env,
+        "gemini",
+        "pre",
+        &gemini(&env, "BeforeTool", "replace", input.clone(), None),
+    );
+    fs::write(&f, "x = 2\nx = 1\n").unwrap();
+    hook(
+        &env,
+        "gemini",
+        "post",
+        &gemini(&env, "AfterTool", "replace", input, Some(json!({}))),
+    );
+    let a = env.find("file_write", &f);
+    assert_eq!(a["status"], "recorded");
+    assert_eq!(a["reversible"], false, "{a}");
+    let out = env.run(&["undo", &id(&a)]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(fs::read(&f).unwrap(), b"x = 2\nx = 1\n");
+}
+
+#[test]
+fn gemini_pending_row_overtaken_by_a_newer_record_is_not_adopted() {
+    let env = Env::new();
+    let f = env.path("shared.txt");
+    fs::write(&f, "v0\n").unwrap();
+    let input = json!({ "file_path": f, "content": "v2\n" });
+    // a BeforeTool whose call never finished leaves a pending row holding v0
+    hook(
+        &env,
+        "gemini",
+        "pre",
+        &gemini(&env, "BeforeTool", "write_file", input.clone(), None),
+    );
+    // another agent then records its own write of the same file
+    let other = json!({
+        "session_id": "other",
+        "cwd": env.dir(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": f, "content": "v1\n" },
+        "tool_use_id": "tu_other",
+    });
+    hook(&env, "claude-code", "pre", &other);
+    fs::write(&f, "v1\n").unwrap();
+    hook(&env, "claude-code", "post", &other);
+    // Gemini's next write reaches only its AfterTool
+    fs::write(&f, "v2\n").unwrap();
+    hook(
+        &env,
+        "gemini",
+        "post",
+        &gemini(&env, "AfterTool", "write_file", input, Some(json!({}))),
+    );
+    let gem = env
+        .log()
+        .into_iter()
+        .rev()
+        .find(|a| a["agent"] == "gemini-cli" && a["status"] == "recorded")
+        .unwrap();
+    assert_eq!(gem["reversible"], false, "v0 would erase v1: {gem}");
+    let out = env.run(&["undo", &id(&gem)]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(fs::read(&f).unwrap(), b"v2\n");
+}
+
+// replies when the hook cannot run
+
+/// runs a hook with its own FOOTPRINTS_HOME and returns what it printed.
+fn hook_in(env: &Env, home: &std::path::Path, args: &[&str], input: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut child = env
+        .cmd()
+        .env("FOOTPRINTS_HOME", home)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn every_dialect_replies_safely_when_the_hook_cannot_run() {
+    let env = Env::new();
+    let target = env.path("w.txt");
+    let not_a_folder = env.home.path().join("home-file");
+    fs::write(&not_a_folder, "keep\n").unwrap();
+    let body = json!({
+        "session_id": "s",
+        "cwd": env.dir(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": { "file_path": target, "content": "x" },
+        "tool_use_id": "tu_safe",
+    })
+    .to_string();
+    let allow = "{\"permission\":\"allow\"}\n";
+    for (from, phase, want) in [
+        ("claude-code", "pre", ""),
+        ("claude-code", "post", ""),
+        ("cursor", "pre", allow),
+        ("cursor", "post", ""),
+        ("codex", "pre", ""),
+        ("codex", "post", ""),
+        ("gemini", "pre", "{}\n"),
+        ("gemini", "post", "{}\n"),
+        // an agent name clap does not know gets the reply that blocks nothing
+        ("bogus", "pre", ""),
+        ("bogus", "post", ""),
+    ] {
+        let cases: [(&str, std::process::Output); 3] = [
+            (
+                "a bad flag",
+                env.with_stdin(&["hook", phase, "--from", from, "--no-such-flag"], &body),
+            ),
+            (
+                "empty stdin",
+                env.with_stdin(&["hook", phase, "--from", from], ""),
+            ),
+            (
+                "a FOOTPRINTS_HOME that is a file",
+                hook_in(&env, &not_a_folder, &["hook", phase, "--from", from], &body),
+            ),
+        ];
+        for (case, out) in cases {
+            let what = format!("{from} {phase} with {case}");
+            assert_eq!(out.status.code(), Some(0), "{what}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{what}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("footprints: hook error"),
+                "{what}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert!(!target.exists());
+    assert_eq!(fs::read(&not_a_folder).unwrap(), b"keep\n");
+    assert!(env.log().is_empty(), "nothing was recorded");
+}
+
+#[test]
+fn hook_agent_flag_overrides_the_stored_name() {
+    let env = Env::new();
+    let input = json!({ "query": "who am i" });
+    for (phase, event) in [("pre", "BeforeTool"), ("post", "AfterTool")] {
+        let body = gemini(
+            &env,
+            event,
+            "google_web_search",
+            input.clone(),
+            Some(json!({})),
+        );
+        let out = env.with_stdin(
+            &["hook", phase, "--from", "gemini", "--agent", "night-shift"],
+            &body.to_string(),
+        );
+        assert!(out.status.success());
+        assert!(
+            out.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{}\n");
+    }
+    let log = env.log();
+    assert_eq!(log.len(), 1, "the pre and post hooks pair: {log:?}");
+    assert_eq!(log[0]["agent"], "night-shift");
+    assert_eq!(log[0]["status"], "recorded");
+}
+
+// every tool every example hook block selects
+
+/// the tool names in a matcher such as `Write|Edit` or `^(Bash|apply_patch)$`.
+fn matcher_names(m: &str) -> Vec<&str> {
+    let inner = m
+        .trim_start_matches('^')
+        .trim_end_matches('$')
+        .trim_start_matches('(')
+        .trim_end_matches(')');
+    let names: Vec<&str> = inner.split('|').collect();
+    for n in &names {
+        assert!(
+            !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "matcher {m:?} is more than a list of names, so this test cannot read it"
+        );
+    }
+    names
+}
+
+/// every hook command in one matcher entry: Cursor puts it on the entry, the others nest it.
+fn entry_commands(entry: &Value) -> Vec<String> {
+    if let Some(c) = entry["command"].as_str() {
+        return vec![c.to_string()];
+    }
+    entry["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["command"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// runs one example hook command on `body` in a fresh ledger and returns the rows it left.
+fn run_example(command: &str, body: &Value, setup: impl Fn(&Env)) -> Vec<Value> {
+    let env = Env::new();
+    setup(&env);
+    let mut words = command.split_whitespace();
+    assert_eq!(words.next(), Some("footprints"), "{command}");
+    let args: Vec<&str> = words.collect();
+    let body = body.to_string().replace("@DIR@", &json_path(&env.dir()));
+    let out = env.with_stdin(&args, &body);
+    assert!(out.status.success(), "{command}");
+    assert!(
+        out.stderr.is_empty(),
+        "{command}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    env.log()
+}
+
+/// a path as it sits inside a JSON string, backslashes escaped.
+fn json_path(p: &std::path::Path) -> String {
+    let quoted = serde_json::to_string(&p.to_string_lossy()).unwrap();
+    quoted[1..quoted.len() - 1].to_string()
+}
+
+#[test]
+fn every_tool_in_every_matcher_is_recorded() {
+    let sep = std::path::MAIN_SEPARATOR;
+    let file = format!("@DIR@{sep}t.txt");
+    let patch = "*** Begin Patch\n*** Add File: p.txt\n+x\n*** End Patch\n";
+    // one input that every supported tool can read its target from
+    let tool_input = json!({
+        "file_path": file,
+        "notebook_path": file,
+        "content": "x\n",
+        "command": patch,
+        "url": "https://example.com/",
+        "prompt": "summarise https://example.com/",
+        "query": "footprints",
+    });
+    let mut checked = 0;
+    for (snippet_name, snippet) in [
+        ("claude-code", footprints::CLAUDE_CODE_SETTINGS),
+        ("cursor", footprints::CURSOR_HOOKS),
+        ("codex", footprints::CODEX_HOOKS),
+        ("gemini", footprints::GEMINI_SETTINGS),
+    ] {
+        let v: Value = serde_json::from_str(snippet).unwrap();
+        for (event, entries) in v["hooks"].as_object().unwrap() {
+            for entry in entries.as_array().unwrap() {
+                for command in entry_commands(entry) {
+                    let pre = command.split_whitespace().nth(2) == Some("pre");
+                    let want = if pre { "pending" } else { "recorded" };
+                    // the post hook finds the files the tool wrote
+                    let setup = |env: &Env| {
+                        if !pre {
+                            fs::write(env.path("t.txt"), "b\n").unwrap();
+                            fs::write(env.path("p.txt"), "x\n").unwrap();
+                        }
+                    };
+                    let Some(matcher) = entry["matcher"].as_str() else {
+                        // Cursor's shell and file edit hooks name no tool, only the event
+                        let body = json!({
+                            "conversation_id": "s",
+                            "hook_event_name": event,
+                            "workspace_roots": ["@DIR@"],
+                            "command": "echo hi",
+                            "file_path": file,
+                            "edits": [{ "old_string": "a", "new_string": "b" }],
+                        });
+                        let rows = run_example(&command, &body, setup);
+                        assert!(
+                            rows.iter().any(|a| a["status"] == want),
+                            "{snippet_name} {event}: {rows:?}"
+                        );
+                        checked += 1;
+                        continue;
+                    };
+                    for name in matcher_names(matcher) {
+                        let body = json!({
+                            "session_id": "s",
+                            "cwd": "@DIR@",
+                            "hook_event_name": event,
+                            "tool_name": name,
+                            "tool_input": tool_input,
+                            "tool_use_id": "tu_all",
+                        });
+                        let rows = run_example(&command, &body, setup);
+                        assert!(
+                            rows.iter()
+                                .any(|a| a["tool"] == name && a["status"] == want),
+                            "{snippet_name} {event} {name} left no {want} row: {rows:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    // at least 8 Claude Code tools on 3 events, 2 Cursor tools on 3 plus 3 bare events, 2
+    // Codex tools on 2 and 5 Gemini CLI tools on 2, so an empty parse cannot pass
+    assert!(checked >= 24 + 6 + 3 + 4 + 10, "{checked}");
 }

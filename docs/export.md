@@ -72,5 +72,9 @@ A trimmed example of the start of the output:
 }
 ```
 
-File contents are never exported, only their hashes. Command text and URLs are exported as
-recorded, so check the output before sending it to a shared collector.
+File contents are never exported, only their hashes.
+
+> [!WARNING]
+> Command text and URLs are exported as recorded, so a secret typed on a command line or put in
+> a URL leaves the machine with the export. Check the output before sending it to a shared
+> collector.

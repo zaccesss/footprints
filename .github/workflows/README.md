@@ -2,12 +2,13 @@
 
 | Workflow | Runs on | What it does |
 | --- | --- | --- |
-| [`ci.yml`](ci.yml), `check` job | Every pull request, every push to `main` and on demand | `cargo fmt --check`, `cargo clippy --all-targets -D warnings`, `cargo test` and `cargo build --release` on Ubuntu, macOS and Windows, then one end-to-end run of the release binary with [`scripts/e2e.sh`](../../scripts/e2e.sh) |
+| [`ci.yml`](ci.yml), `check` job | Every pull request, every push to `main` and on demand | `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked --no-fail-fast` and `cargo build --release --locked` on Ubuntu, macOS and Windows, then one end-to-end run of the release binary with [`scripts/e2e.sh`](../../scripts/e2e.sh) |
 | [`ci.yml`](ci.yml), `msrv` job | The same triggers | `cargo check --all-targets` on Rust 1.89, the `rust-version` in `Cargo.toml`, on Ubuntu only to keep it cheap |
 | [`ci.yml`](ci.yml), `build` job | The same triggers | A release build for each published target: macOS arm64 and x86_64, Linux x86_64 and aarch64 (musl) and Windows x86_64. Each binary is kept as a workflow artefact for seven days |
 | [`ci.yml`](ci.yml), `app` job | The same triggers | Clippy, tests and a release build of the menu bar app in [`app/`](../../app/README.md) on macOS, Windows and Ubuntu. The Ubuntu job installs WebKitGTK and libayatana-appindicator with apt first |
-| [`release.yml`](release.yml), `version`, `build`, `attach` and `publish` jobs | A pushed `v*` tag | Checks the tag against `Cargo.toml`, builds the same five targets, packages each with the docs, attaches the archives and their sha256 sums to the existing GitHub release for the tag with `gh release upload`, then publishes the crate to crates.io |
-| [`release.yml`](release.yml), `app` and `attach-app` jobs | The same tag, beside the command line builds | Builds the menu bar app with the Tauri CLI: a universal macOS `.app` in a zip, a Windows NSIS installer and a Linux `.deb` and AppImage built on Ubuntu 22.04. Each gets a sha256 file and all of them are attached to the release. The builds are unsigned. Nothing else waits for these jobs, so a failed app build never holds up crates.io, Homebrew or winget |
+| [`ci.yml`](ci.yml), `advisories` job | Every pull request, every push to `main`, on demand and every Monday at 06:17 UTC | `cargo deny check advisories` on the command line crate and on the menu bar app with [`deny.toml`](../../deny.toml). A known vulnerability, an unsound or unmaintained crate or a yanked version in either lockfile fails it unless `deny.toml` accepts it with a reason. The Monday run skips every other job |
+| [`release.yml`](release.yml), `version`, `build`, `attest`, `attach`, `package` and `publish` jobs | A pushed `v*` tag | Checks the tag against `Cargo.toml`, builds the same five targets and packages each with the docs. `attest` signs a build provenance attestation for every archive and its sha256 sum. `attach` then adds them to the existing GitHub release for the tag with `gh release upload`. `package` runs `cargo package --locked` beside the builds and `publish` publishes the crate to crates.io once both `attach` and `package` have passed |
+| [`release.yml`](release.yml), `app`, `attest-app` and `attach-app` jobs | The same tag, beside the command line builds | Builds the menu bar app with the Tauri CLI: a universal macOS `.app` in a zip, a Windows NSIS installer and a Linux `.deb` and AppImage built on Ubuntu 22.04. Each gets a sha256 file. `attest-app` signs a build provenance attestation for every bundle and sum, then `attach-app` attaches all of them to the release. The bundles are not code signed. Nothing else waits for these jobs, so a failed app build never holds up crates.io, Homebrew or winget |
 | [`release.yml`](release.yml), `homebrew` job | The same tag, once the files are attached | Fills [`packaging/homebrew/footprints.rb`](../../packaging/homebrew/footprints.rb) from the release's `.sha256` files with [`packaging/fill-checksums.sh`](../../packaging/fill-checksums.sh) then writes it to `Formula/footprints.rb` on the main branch of `zaccesss/homebrew-tap` as a Zac Bot commit. Skipped with a note in the run summary when the `TAP_TOKEN` secret is missing. A failed update is a warning that never fails the run |
 | [`release.yml`](release.yml), `winget` job | The same tag, once the files are attached | Opens the pull request for the new version of `zaccesss.Footprints` in `microsoft/winget-pkgs` from the `zaccesss/winget-pkgs` fork with `vedantmgoyal9/winget-releaser`. Skipped with a note in the run summary when the `WINGET_TOKEN` secret is missing or the package is not in winget yet |
 
@@ -18,28 +19,41 @@ directories only and set `FOOTPRINTS_HOME` to one, so a run never touches a real
 Windows the `check` job puts Git for Windows' `usr\bin` on the path, since the tests drive the
 wrapper with small `sh` scripts.
 
-`ci.yml` has no secrets and only read access to the repository contents. Every action in both
-workflows is pinned to a commit.
+`ci.yml` has no secrets and only read access to the repository contents. Its concurrency group
+includes the event name, so the Monday advisory run and a push to `main` never cancel each other.
+Every action in both workflows is pinned to a full commit SHA with its version in a comment.
 
 The release workflow never creates a GitHub release. The release is made by a maintainer from a
-signed tag. The workflow waits up to 10 minutes for it before attaching files. Its `attach`
-and `attach-app` jobs are the only ones with write access to contents, used only to attach those
-files. The
-`homebrew` and `winget` jobs write to other repositories with their own tokens and only read
-this one.
+signed tag. The workflow waits up to 10 minutes for it before attaching files. Its `attach` and
+`attach-app` jobs are the only ones with write access to contents, used only to attach those
+files. The `homebrew` and `winget` jobs write to other repositories with their own tokens and
+only read this one.
+
+No job that compiles code holds an OIDC token. The `build`, `app` and `package` jobs run every
+dependency's build script and procedural macro (and the app build runs the Tauri CLI from npm), so
+they only read the repository and none of them restores a cache. The `attest` and `attest-app`
+jobs download the files those builds made, check the count and sign a build provenance
+attestation for each with `actions/attest`. They are the only jobs with `attestations: write`.
+`attach` waits for `attest` and `attach-app` waits for `attest-app`, so no file reaches the
+release before its attestation exists. Anyone can check a downloaded file with
+`gh attestation verify <file> --repo zaccesss/footprints`.
 
 Its `publish` job uses crates.io Trusted Publishing. It runs in the `crates-io` environment with
 `id-token: write`. `rust-lang/crates-io-auth-action` swaps GitHub's OIDC token for a
-short-lived crates.io token, so no crates.io token is stored as a secret. It runs only after every
-platform's files are attached. When the version in `Cargo.toml` is already on crates.io the job
-skips publishing and says so in the run summary.
+short-lived crates.io token, so no crates.io token is stored as a secret. The `package` job runs
+`cargo package --locked` beside the builds with read access only, which builds the crate from its
+`.crate` file. `publish` then runs `cargo publish --no-verify --locked`, which packages and uploads
+without compiling, so no dependency code runs in the job that can ask for a token. It runs only
+after every platform's files are attached and `package` has passed. When the version in
+`Cargo.toml` is already on crates.io the job skips publishing and says so in the run summary.
 
 ## Homebrew and winget
 
 Both jobs run after `attach` and neither blocks the crates.io publish. Each checks for its secret
 first. A missing secret skips the job with a note in the run summary, so the release itself still
 succeeds. A tap update that fails is reported as a warning in the run summary without failing the
-run. A `winget` secret that is present but wrong fails that job, so the problem shows on the run.
+run. A `winget` submission that fails, such as one with a wrong `WINGET_TOKEN`, is reported as a
+warning in the same way.
 
 | Secret | Kind | Scope | Used by |
 | --- | --- | --- | --- |
@@ -63,9 +77,10 @@ The `winget` job uses
 version was submitted by hand, so until that pull request is accepted the job finds no package
 and skips. The winget maintainers review every pull request, which usually takes a day or two.
 
-> [!IMPORTANT]
-> crates.io can only add a trusted publisher to a crate that already exists. The very first
-> publish of `footprints` is therefore done once by hand with `cargo publish`. After that the
-> trusted publisher is added on the crate's settings page on crates.io: repository
-> `zaccesss/footprints`, workflow `release.yml` and environment `crates-io`. The `crates-io`
-> environment must exist in the repository's settings too.
+> [!NOTE]
+> crates.io can only add a trusted publisher to a crate that already exists, so the first publish
+> of `footprints` (0.1.0) was done once by hand with `cargo publish`. The trusted publisher was
+> then added on the crate's settings page on crates.io: repository `zaccesss/footprints`,
+> workflow `release.yml` and environment `crates-io`. Every release since 0.2.0 has published
+> through it. A fork that publishes its own crate needs the same steps and its own `crates-io`
+> environment.

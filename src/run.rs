@@ -11,6 +11,7 @@
 //! starts. If the wrapper is killed, `footprints recover` (also run at the start of every
 //! `footprints run`) records the changes from that staging area later.
 
+use crate::output::sanitise;
 use crate::snapshot::{self, Before, Manifest};
 use crate::store::{Action, Kind, Status, Store, now_ms};
 use anyhow::{Context, Result, bail};
@@ -59,8 +60,12 @@ pub fn run(store: &Store, opts: &RunOptions) -> Result<RunOutcome> {
         Some(d) => d.clone(),
         None => std::env::current_dir()?,
     };
-    let root = crate::platform::canonical(&root)
-        .with_context(|| format!("watched directory {} does not exist", root.display()))?;
+    let root = crate::platform::canonical(&root).with_context(|| {
+        format!(
+            "watched directory {} does not exist",
+            sanitise(&root.to_string_lossy())
+        )
+    })?;
     let excl = snapshot::exclusions(store);
     if excl.iter().any(|x| root.starts_with(x)) {
         bail!("the watched directory is inside the footprints data directory");
@@ -71,7 +76,7 @@ pub fn run(store: &Store, opts: &RunOptions) -> Result<RunOutcome> {
         bail!(
             "{} holds more than {} files, so a reliable pre-image cannot be taken. Pick a \
              narrower --dir or raise FOOTPRINTS_MAX_FILES",
-            root.display(),
+            sanitise(&root.to_string_lossy()),
             snapshot::max_files()
         );
     }
@@ -88,9 +93,9 @@ pub fn run(store: &Store, opts: &RunOptions) -> Result<RunOutcome> {
     });
 
     let staging_root = store.home().join("staging");
-    crate::store::private_dir(&staging_root)?;
+    crate::store::private_dir_all(&staging_root)?;
     let staging = staging_root.join(format!("{}-{}", std::process::id(), now_ms()));
-    crate::store::private_dir(&staging)?;
+    crate::store::private_dir_all(&staging)?;
     stage(&root, &staging, &before.files)?;
 
     let manifest = Manifest::from_walk(&root, &before);
@@ -111,19 +116,22 @@ pub fn run(store: &Store, opts: &RunOptions) -> Result<RunOutcome> {
     let _finished = Finished;
     let status = {
         let _guard = crate::signals::ChildGuard::new();
-        Command::new(&opts.command[0])
+        let mut child = Command::new(&opts.command[0]);
+        child
             .args(&opts.command[1..])
             .current_dir(&root)
-            .env("FOOTPRINTS_SESSION", &session)
+            .env("FOOTPRINTS_SESSION", &session);
+        restore_umask(&mut child);
+        child
             .status()
-            .with_context(|| format!("starting {}", opts.command[0]))
+            .with_context(|| format!("starting {}", sanitise(&opts.command[0])))
     };
 
     let status = match status {
         Ok(s) => s,
         Err(e) => {
             drop(watcher);
-            let _ = fs::remove_dir_all(&staging);
+            remove_staging(store.home(), &staging);
             // a command that never started changed nothing, so its pending entry would only
             // mislead
             store.delete(cmd_action.id)?;
@@ -188,13 +196,27 @@ fn finish(
         }
     }
     let opaque_moved = snapshot::opaque_changed(&manifest.opaque, &after.opaque);
-    let mut changes = Vec::new();
+    let mut found = Vec::new();
+    let mut unseen = snapshot::Unseen::default();
     for path in paths {
         let before = if let Some(meta) = before_meta.get(&path) {
             let rel = path.strip_prefix(root).unwrap_or(&path);
             let copy = staging.join(rel);
             let stored = if meta.size <= snapshot::max_file_bytes() && copy.is_file() {
-                Some(store.blobs.put_file(&copy)?)
+                match staged_bytes(&copy) {
+                    Ok(bytes) => Some(store.blobs.put(&bytes)?),
+                    // a copy cloned with mode 000 can never be read back, so only this file
+                    // loses its pre-image and its change is recorded as one that cannot be
+                    // undone. Any other failure (a read error, a full disk) may pass, so the
+                    // run is left pending with its staging area for a later recover
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => None,
+                    Err(e) => {
+                        return Err(anyhow::Error::new(e).context(format!(
+                            "reading the staged copy {}",
+                            sanitise(&copy.to_string_lossy())
+                        )));
+                    }
+                }
             } else {
                 None
             };
@@ -207,27 +229,113 @@ fn finish(
         } else {
             Before::Absent
         };
-        if let Some(mut a) = snapshot::change_action(store, cmd, &path, before, opaque_moved)? {
-            a.tool = Some("run".into());
-            changes.push(store.insert(&a)?);
+        match snapshot::change_action(store, cmd, &path, before, opaque_moved) {
+            Ok(Some(mut a)) => {
+                a.tool = Some("run".into());
+                found.push(a);
+            }
+            Ok(None) => {}
+            Err(e) => unseen.take(&path, e, &after.opaque)?,
         }
     }
     cmd.status = Status::Recorded;
     cmd.end_time_ms = Some(now_ms());
     cmd.staging = None;
-    cmd.note = Some(format!(
+    let mut note = format!(
         "{note_prefix}{} file change(s) recorded under {}{note_suffix}; changes outside it were \
          not captured",
-        changes.len(),
+        found.len(),
         root.display()
-    ));
-    store.save(cmd)?;
-    let _ = fs::remove_dir_all(staging);
+    );
+    for g in unseen.notes() {
+        note.push_str("; ");
+        note.push_str(&g);
+    }
+    cmd.note = Some(note);
+    // the rows and the finished command go in together, so a finish that fails part-way
+    // leaves the command pending with no rows and a later recover never inserts them twice
+    let changes = store.batch(|s| {
+        let ids = found
+            .iter()
+            .map(|a| s.insert(a))
+            .collect::<Result<Vec<_>>>()?;
+        s.save(cmd)?;
+        Ok(ids)
+    })?;
+    remove_staging(store.home(), staging);
     Ok(changes)
 }
 
+/// the bytes of a staged copy. Tests stand in a failed read here.
+fn staged_bytes(copy: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    if let Some(kind) = seam::READ_FAULT.with(|c| c.get()) {
+        return Err(kind.into());
+    }
+    fs::read(copy)
+}
+
+#[cfg(test)]
+mod seam {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// the error every read of a staged copy fails with on this thread, when set
+        pub static READ_FAULT: Cell<Option<std::io::ErrorKind>> = const { Cell::new(None) };
+    }
+}
+
+/// footprints runs with umask 077 so nothing it writes is ever readable by others, but the
+/// command it wraps must create files exactly as it would without footprints. The inherited
+/// mask is put back between fork and exec. umask is async-signal-safe and the closure neither
+/// allocates nor locks, as `pre_exec` requires.
+#[cfg(unix)]
+fn restore_umask(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let Some(mask) = crate::store::inherited_umask() else {
+        return;
+    };
+    let mask = mask as libc::mode_t;
+    // SAFETY: the closure only calls umask, which is async-signal-safe
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::umask(mask);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_umask(_cmd: &mut Command) {}
+
+/// true only for a real folder (not a link) directly inside `<home>/staging`. A staging path
+/// comes from the ledger, which an imported archive or a damaged row could fill with any
+/// path, so nothing outside the staging folder is ever read, waited on or removed.
+pub(crate) fn is_own_staging(home: &Path, staging: &Path) -> bool {
+    let Ok(md) = fs::symlink_metadata(staging) else {
+        return false;
+    };
+    if !md.is_dir() {
+        return false;
+    }
+    let (Some(parent), Ok(root)) = (
+        staging.parent(),
+        crate::platform::canonical(&home.join("staging")),
+    ) else {
+        return false;
+    };
+    crate::platform::canonical(parent).is_ok_and(|p| p == root)
+}
+
+/// the only place a staging folder is removed.
+fn remove_staging(home: &Path, staging: &Path) {
+    if is_own_staging(home, staging) {
+        let _ = fs::remove_dir_all(staging);
+    }
+}
+
 /// records unfinished runs whose wrapper is gone, then removes staging areas nothing refers
-/// to. Returns a line for each run it recovered.
+/// to. Returns a line for each run it recovered or had to leave for later.
 pub fn recover(store: &Store) -> Result<Vec<String>> {
     let mut out = Vec::new();
     let mut referenced: HashSet<PathBuf> = HashSet::new();
@@ -235,16 +343,35 @@ pub fn recover(store: &Store) -> Result<Vec<String>> {
         let Some(staging) = cmd.staging.clone().map(PathBuf::from) else {
             continue;
         };
-        if pid_of(&staging).is_some_and(crate::platform::process_alive) {
+        let own = is_own_staging(store.home(), &staging);
+        if own && pid_of(&staging).is_some_and(crate::platform::process_alive) {
             referenced.insert(staging);
             continue;
         }
-        let manifest: Option<Manifest> = cmd
+        let read = cmd
             .manifest_hash
             .as_deref()
-            .and_then(|h| store.blobs.get(h).ok())
+            .filter(|_| own)
+            .map(|h| store.blobs.get(h));
+        if let Some(Err(e)) = &read
+            && crate::blob::over_cap(e).is_some()
+        {
+            // the manifest is there, but this process was told not to read a blob of its
+            // size. The staging area is the only copy of what the files held before the run,
+            // so the command and its folder are left for a recover that can read the manifest
+            referenced.insert(staging);
+            out.push(format!(
+                "#{} was left for a later recover: its manifest cannot be read ({e:#}). Its \
+                 staging area is kept. Unset {} or raise it, then run `footprints recover` again",
+                cmd.id,
+                crate::blob::MAX_BLOB_BYTES_VAR
+            ));
+            continue;
+        }
+        let manifest: Option<Manifest> = read
+            .and_then(|r| r.ok())
             .and_then(|b| serde_json::from_slice(&b).ok());
-        let Some(manifest) = manifest.filter(|_| staging.is_dir()) else {
+        let Some(manifest) = manifest else {
             cmd.status = Status::Recorded;
             cmd.staging = None;
             cmd.note = Some(
@@ -259,7 +386,8 @@ pub fn recover(store: &Store) -> Result<Vec<String>> {
             ));
             continue;
         };
-        let changes = finish(
+        let id = cmd.id;
+        let finished = finish(
             store,
             &mut cmd,
             &manifest,
@@ -267,14 +395,25 @@ pub fn recover(store: &Store) -> Result<Vec<String>> {
             &HashSet::new(),
             "recovered after the wrapper stopped early, exit status unknown; ",
             "",
-        )?;
-        out.push(format!(
-            "recovered #{} from an interrupted run with {} file change(s)",
-            cmd.id,
-            changes.len()
-        ));
+        );
+        match finished {
+            Ok(changes) => out.push(format!(
+                "recovered #{id} from an interrupted run with {} file change(s)",
+                changes.len()
+            )),
+            // one run that cannot be finished must never stop the runs after it, nor the
+            // command that called this. It wrote nothing, so a later recover tries it again
+            Err(e) => {
+                referenced.insert(staging);
+                out.push(format!(
+                    "#{id} was left for a later recover: {}. Its staging area is kept. Run \
+                     `footprints recover` again once that is fixed",
+                    sanitise(&format!("{e:#}"))
+                ));
+            }
+        }
     }
-    clean_stale_staging(&store.home().join("staging"), &referenced);
+    clean_stale_staging(store.home(), &referenced);
     Ok(out)
 }
 
@@ -294,8 +433,8 @@ fn pid_of(staging: &Path) -> Option<u32> {
 }
 
 /// removes old staging areas left by a run whose ledger entry no longer refers to them.
-fn clean_stale_staging(dir: &Path, referenced: &HashSet<PathBuf>) {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn clean_stale_staging(home: &Path, referenced: &HashSet<PathBuf>) {
+    let Ok(entries) = fs::read_dir(home.join("staging")) else {
         return;
     };
     for e in entries.flatten() {
@@ -310,7 +449,7 @@ fn clean_stale_staging(dir: &Path, referenced: &HashSet<PathBuf>) {
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age > STALE_STAGING);
         if old {
-            let _ = fs::remove_dir_all(path);
+            remove_staging(home, &path);
         }
     }
 }
@@ -324,7 +463,7 @@ struct RootLock {
 impl RootLock {
     fn take(store: &Store, root: &Path) -> Result<RootLock> {
         let dir = store.home().join("locks");
-        crate::store::private_dir(&dir)?;
+        crate::store::private_dir_all(&dir)?;
         let _guard = DirLock::take(&dir.join(".guard"))?;
         for e in fs::read_dir(&dir)?.flatten() {
             let p = e.path();
@@ -354,13 +493,13 @@ impl RootLock {
                 bail!(
                     "another footprints run (process {pid}) is already watching {}, which \
                      overlaps {}. Wait for it to finish or pick a separate --dir",
-                    other.display(),
-                    root.display()
+                    sanitise(&other.to_string_lossy()),
+                    sanitise(&root.to_string_lossy())
                 );
             }
         }
         let path = dir.join(format!("{}.lock", std::process::id()));
-        fs::write(&path, root.to_string_lossy().as_bytes())?;
+        crate::store::write_private(&path, root.to_string_lossy().as_bytes())?;
         Ok(RootLock { path })
     }
 }
@@ -381,11 +520,13 @@ pub(crate) struct DirLock {
 
 impl DirLock {
     pub(crate) fn take(path: &Path) -> Result<DirLock> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let file = crate::store::open_private(
+            crate::store::private_options()
+                .create(true)
+                .truncate(false)
+                .write(true),
+            path,
+        )?;
         file.lock()
             .with_context(|| format!("could not lock {}", path.display()))?;
         Ok(DirLock { _file: file })
@@ -393,11 +534,13 @@ impl DirLock {
 
     /// None when another process holds the lock.
     pub(crate) fn try_take(path: &Path) -> Result<Option<DirLock>> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let file = crate::store::open_private(
+            crate::store::private_options()
+                .create(true)
+                .truncate(false)
+                .write(true),
+            path,
+        )?;
         match file.try_lock() {
             Ok(()) => Ok(Some(DirLock { _file: file })),
             Err(fs::TryLockError::WouldBlock) => Ok(None),
@@ -419,11 +562,34 @@ fn stage(root: &Path, staging: &Path, files: &BTreeMap<PathBuf, snapshot::Meta>)
         let rel = path.strip_prefix(root).unwrap_or(path);
         let dest = staging.join(rel);
         if let Some(dir) = dest.parent() {
-            fs::create_dir_all(dir)?;
+            crate::store::private_dir_all(dir)?;
         }
-        let _ = crate::platform::clone_or_copy(path, &dest);
+        if crate::platform::clone_or_copy(path, &dest).is_ok() {
+            narrow_copy(&dest);
+        }
     }
     Ok(())
+}
+
+/// a clone or copy carries the source file's mode, so a staged copy of a readable file would
+/// be readable by others too. The copy is opened without following a link, so a staged link
+/// never passes the change on to the file it points at.
+fn narrow_copy(dest: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dest);
+        if let Ok(f) = f
+            && f.metadata().is_ok_and(|m| m.is_file())
+        {
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dest;
 }
 
 fn start_watcher(
@@ -442,7 +608,7 @@ fn start_watcher(
     if let Err(e) = w.watch(root, RecursiveMode::Recursive) {
         eprintln!(
             "footprints: could not watch {} ({e}); relying on the rescan",
-            root.display()
+            sanitise(&root.to_string_lossy())
         );
         return None;
     }
@@ -502,5 +668,148 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(shell_join(&args), r#"sh -c 'echo '\''hi'\'' > a.txt'"#);
+    }
+
+    #[test]
+    fn pid_of_reads_the_process_id_at_the_start_of_a_staging_name() {
+        assert_eq!(
+            pid_of(Path::new("/h/staging/4321-1700000000000")),
+            Some(4321)
+        );
+        assert_eq!(pid_of(Path::new("4321")), Some(4321));
+        for bad in ["/h/staging/abc-1", "/h/staging/-1", "/h/staging/", "", "/"] {
+            assert_eq!(pid_of(Path::new(bad)), None, "{bad:?}");
+        }
+        assert_eq!(staging_pid(Path::new("/h/staging/7-8")), Some(7));
+    }
+
+    /// a staging area is removed only when nothing refers to it, its process is gone and it
+    /// is older than an hour. Setting the age of a folder needs a handle on it, which std
+    /// gives on Unix only.
+    #[cfg(unix)]
+    #[test]
+    fn clean_stale_staging_removes_only_old_unreferenced_areas_of_dead_processes() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = home.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        // far above any real process id, so no process has it. Spawning a real process here
+        // could hand another test's ledger lock to the child between fork and exec
+        let dead = 999_999_999u32;
+        assert!(!crate::platform::process_alive(dead));
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let make = |name: String, aged: bool| {
+            let p = staging.join(name);
+            fs::create_dir(&p).unwrap();
+            fs::write(p.join("copy.txt"), "staged\n").unwrap();
+            if aged {
+                fs::File::open(&p).unwrap().set_modified(old).unwrap();
+            }
+            p
+        };
+        let gone = make(format!("{dead}-1"), true);
+        let young = make(format!("{dead}-2"), false);
+        let live = make(format!("{}-3", std::process::id()), true);
+        let kept = make(format!("{dead}-4"), true);
+        let referenced: HashSet<PathBuf> = [kept.clone()].into_iter().collect();
+        clean_stale_staging(home.path(), &referenced);
+        assert!(!gone.exists(), "an old area of a dead process is removed");
+        for p in [&young, &live, &kept] {
+            assert_eq!(
+                fs::read(p.join("copy.txt")).unwrap(),
+                b"staged\n",
+                "{}",
+                p.display()
+            );
+        }
+    }
+
+    /// a run of `before` over a file, staged and pending, whose command then wrote `after`.
+    struct Staged {
+        _dir: tempfile::TempDir,
+        store: Store,
+        cmd: Action,
+        manifest: Manifest,
+        staging: PathBuf,
+        file: PathBuf,
+    }
+
+    fn staged(before: &str, after: &str) -> Staged {
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::platform::canonical(dir.path()).unwrap().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("f.txt");
+        fs::write(&file, before).unwrap();
+        let store = Store::open(&dir.path().join("home")).unwrap();
+        let walked = snapshot::walk(&root, &[], 100).unwrap();
+        let staging = store.home().join("staging").join("1-1");
+        crate::store::private_dir_all(&staging).unwrap();
+        stage(&root, &staging, &walked.files).unwrap();
+        let manifest = Manifest::from_walk(&root, &walked);
+        let mut cmd = Action::new("t", "s", Kind::Command, "sh agent.sh");
+        cmd.status = Status::Pending;
+        cmd.staging = Some(staging.to_string_lossy().into_owned());
+        cmd.id = store.insert(&cmd).unwrap();
+        fs::write(&file, after).unwrap();
+        Staged {
+            _dir: dir,
+            store,
+            cmd,
+            manifest,
+            staging,
+            file,
+        }
+    }
+
+    fn finish_with(s: &mut Staged, fault: Option<std::io::ErrorKind>) -> Result<Vec<i64>> {
+        seam::READ_FAULT.with(|c| c.set(fault));
+        let out = finish(
+            &s.store,
+            &mut s.cmd,
+            &s.manifest,
+            &s.staging,
+            &HashSet::new(),
+            "",
+            "",
+        );
+        seam::READ_FAULT.with(|c| c.set(None));
+        out
+    }
+
+    #[test]
+    fn a_staged_copy_that_fails_to_read_leaves_the_run_for_a_later_recover() {
+        let mut s = staged("before\n", "after\n");
+        let err = finish_with(&mut s, Some(std::io::ErrorKind::Other)).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("reading the staged copy"),
+            "{err:#}"
+        );
+        // nothing is recorded and the only copy of the old contents is kept
+        let stored = s.store.require(s.cmd.id).unwrap();
+        assert_eq!(stored.status, Status::Pending);
+        assert!(s.store.children(s.cmd.id).unwrap().is_empty());
+        assert!(s.staging.join("f.txt").is_file());
+
+        // the recover that follows can read it and records an edit that can be undone
+        let mut cmd = s.store.require(s.cmd.id).unwrap();
+        std::mem::swap(&mut s.cmd, &mut cmd);
+        let ids = finish_with(&mut s, None).unwrap();
+        assert_eq!(ids.len(), 1);
+        let row = s.store.require(ids[0]).unwrap();
+        assert!(row.reversible, "{row:?}");
+        let pre = s.store.blobs.get(row.pre_hash.as_deref().unwrap()).unwrap();
+        assert_eq!(pre, b"before\n");
+        assert_eq!(fs::read(&s.file).unwrap(), b"after\n");
+    }
+
+    #[test]
+    fn a_staged_copy_that_cannot_be_read_only_costs_its_own_pre_image() {
+        let mut s = staged("before\n", "after\n");
+        let ids = finish_with(&mut s, Some(std::io::ErrorKind::PermissionDenied)).unwrap();
+        assert_eq!(ids.len(), 1);
+        let row = s.store.require(ids[0]).unwrap();
+        assert_eq!(row.kind, Kind::FileWrite);
+        assert!(!row.reversible, "{row:?}");
+        assert!(row.pre_hash.is_none());
+        assert_eq!(s.store.require(s.cmd.id).unwrap().status, Status::Recorded);
     }
 }

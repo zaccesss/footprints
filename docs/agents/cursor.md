@@ -47,11 +47,19 @@ rather than guessed.
    command -v footprints
    ```
 
-2. Print the hook configuration:
+2. Add the hooks:
 
    ```sh
-   footprints install cursor --print
+   footprints install cursor
    ```
+
+   It shows the change to `~/.cursor/hooks.json` as a diff and asks before it writes anything. It
+   keeps a dated backup of the original beside the file and leaves every other entry as it was. A
+   file with no `"version"` gets `"version": 1`. Any other version is refused. `--project` changes
+   `.cursor/hooks.json` in the current folder instead and `--file PATH` changes any other file.
+   Cursor's own site does not document the user-level file on Windows, so on Windows use
+   `--project` or `--file PATH`. To merge by hand instead, `footprints install cursor --print`
+   prints this block:
 
    ```json
    {
@@ -70,15 +78,15 @@ rather than guessed.
    The same JSON is in [`hooks/cursor/hooks.example.json`](../../hooks/cursor/hooks.example.json).
    Cursor reads `matcher` as a regular expression on the tool name.
 
-3. Merge it into one hooks file. If the file already has hooks, add these entries to its event
-   arrays.
+   The hooks can live in either of these files. A hand merge adds the entries to the event
+   arrays of a file that already has hooks.
 
-   | File | Scope |
-   | --- | --- |
-   | `~/.cursor/hooks.json` | Every project |
-   | `<project>/.cursor/hooks.json` | One project |
+   | File | Scope | Install flag |
+   | --- | --- | --- |
+   | `~/.cursor/hooks.json` | Every project | None (not on Windows) |
+   | `<project>/.cursor/hooks.json` | One project | `--project`, run in the project folder |
 
-4. Restart Cursor so it loads the file.
+3. Restart Cursor so it loads the file.
 
 The before hooks always print `{"permission":"allow"}` on standard output, even after an error.
 Cursor blocks an action whose hook replies with invalid JSON or a reply that does not match the
@@ -130,7 +138,8 @@ Cursor's MCP settings page lists the server once it has started.
 
 ## Remove it
 
-1. Delete the six Footprints entries from `hooks.json`.
+1. Run `footprints install cursor --uninstall` (add `--project` for a project file). It removes
+   only the Footprints entries, shows the change and asks first.
 2. Delete the `footprints` entry from `mcp.json` if it was added.
 3. Restart Cursor.
 

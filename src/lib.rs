@@ -6,10 +6,12 @@
 //! `footprints daemon` sees changes made by any process at all under the roots it watches.
 
 pub mod blob;
+pub mod budget;
 pub mod daemon;
 pub mod diff;
 pub mod export;
 pub mod hook;
+pub mod install;
 pub mod mcp;
 pub mod output;
 pub mod platform;

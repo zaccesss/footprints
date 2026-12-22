@@ -785,6 +785,10 @@ fn record_changes(store: &Store, parent: &Action, m: &Manifest) -> Result<(usize
     let candidates = snapshot::candidates(&m.metas(), &m.links, &after);
     let total = candidates.len();
     let mut n = 0;
+    let mut unseen = snapshot::Unseen::default();
+    for p in &m.unread {
+        unseen.unread_before(p);
+    }
     for (i, path) in candidates.into_iter().enumerate() {
         if std::time::Instant::now() > deadline {
             gaps.push(format!(
@@ -803,11 +807,16 @@ fn record_changes(store: &Store, parent: &Action, m: &Manifest) -> Result<(usize
         } else {
             Before::Absent
         };
-        if let Some(c) = snapshot::change_action(store, parent, &path, before, opaque_moved)? {
-            store.insert(&c)?;
-            n += 1;
+        match snapshot::change_action(store, parent, &path, before, opaque_moved) {
+            Ok(Some(c)) => {
+                store.insert(&c)?;
+                n += 1;
+            }
+            Ok(None) => {}
+            Err(e) => unseen.take(&path, e, &after.opaque)?,
         }
     }
+    gaps.extend(unseen.notes());
     Ok((n, gaps))
 }
 
@@ -819,6 +828,61 @@ mod tests {
         Edit {
             old_string: old.into(),
             new_string: new.into(),
+        }
+    }
+
+    /// a Gemini CLI style call with no id, for the pairing tests below.
+    fn idless(event: &str, path: &Path) -> HookInput {
+        HookInput::parse(
+            &serde_json::json!({
+                "session_id": "gem",
+                "hook_event_name": event,
+                "tool_name": "write_file",
+                "tool_input": { "file_path": path, "content": "after\n" },
+            })
+            .to_string(),
+        )
+        .unwrap()
+    }
+
+    /// leaves a pending pre-image row for `path` that is `age_ms` old and returns its id.
+    fn pending_row(store: &Store, path: &Path, age_ms: i64) -> i64 {
+        let input = idless("BeforeTool", path);
+        let mut a = pre_file(store, &input, "gemini-cli", path).unwrap();
+        a.status = Status::Pending;
+        a.tool = Some(input.tool_name.clone());
+        a.time_ms = now_ms() - age_ms;
+        store.insert(&a).unwrap()
+    }
+
+    #[test]
+    fn an_idless_pending_row_older_than_a_minute_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("home")).unwrap();
+        let work = crate::platform::canonical(dir.path()).unwrap();
+        for (name, age, adopted) in [
+            ("fresh.txt", 1_000, true),
+            ("stale.txt", IDLESS_PENDING_MS + 5_000, false),
+        ] {
+            let path = work.join(name);
+            std::fs::write(&path, "before\n").unwrap();
+            let row = pending_row(&store, &path, age);
+            std::fs::write(&path, "after\n").unwrap();
+            let got = post(&store, &idless("AfterTool", &path), "gemini-cli")
+                .unwrap()
+                .unwrap();
+            let rec = store.require(got).unwrap();
+            assert_eq!(rec.status, Status::Recorded, "{name}");
+            assert_eq!(got == row, adopted, "{name}");
+            assert_eq!(rec.reversible, adopted, "{name}");
+            let left = store.require(row).unwrap();
+            if adopted {
+                assert_eq!(left.pre_hash, rec.pre_hash, "{name}");
+            } else {
+                // the old row stays pending, so its pre-image can never be undone onto the file
+                assert_eq!(left.status, Status::Pending, "{name}");
+                assert!(rec.pre_hash.is_none(), "{name}");
+            }
         }
     }
 

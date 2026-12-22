@@ -270,31 +270,43 @@ pub fn run(store: &Store, opts: &DaemonOptions) -> Result<DaemonReport> {
     let mut st = State::new(store, parent, roots.clone(), excl.clone());
 
     crate::signals::on_stop_request();
-    // the watcher starts before the snapshot, so a file that changes while the snapshot runs
-    // still has an event; its create event, if any, is not trusted
-    let (tx, rx) = mpsc::channel::<Event>();
-    let _watcher = start_notify(&roots, tx.clone())?;
-    // only Linux and Windows add a second source
-    #[allow(unused_mut)]
-    let mut sources = String::from("notify");
-    #[cfg(target_os = "linux")]
-    if opts.fanotify {
-        fanotify::start(&roots, tx.clone())?;
-        sources.push_str(", fanotify");
-    }
-    #[cfg(windows)]
-    if opts.usn {
-        usn::start(&roots, tx.clone())?;
-        sources.push_str(", usn");
-    }
-    drop(tx);
     let mut seen: BTreeMap<PathBuf, Seen> = BTreeMap::new();
     let mut events = 0usize;
-    if opts.snapshot {
-        for r in &roots {
-            st.snapshot_root(r)?;
+    let started = (|| -> Result<_> {
+        // the watcher starts before the snapshot, so a file that changes while the snapshot
+        // runs still has an event; its create event, if any, is not trusted
+        let (tx, rx) = mpsc::channel::<Event>();
+        let watcher = start_notify(&roots, tx.clone())?;
+        // only Linux and Windows add a second source
+        #[allow(unused_mut)]
+        let mut sources = String::from("notify");
+        #[cfg(target_os = "linux")]
+        if opts.fanotify {
+            fanotify::start(&roots, tx.clone())?;
+            sources.push_str(", fanotify");
         }
-    }
+        #[cfg(windows)]
+        if opts.usn {
+            usn::start(&roots, tx.clone())?;
+            sources.push_str(", usn");
+        }
+        drop(tx);
+        if opts.snapshot {
+            for r in &roots {
+                st.snapshot_root(r)?;
+            }
+        }
+        Ok((watcher, rx, sources))
+    })();
+    let (_watcher, rx, sources) = match started {
+        Ok(s) => s,
+        Err(e) => {
+            // a daemon that never started recorded nothing, so its row goes rather than
+            // staying pending for the next daemon to close as one that was killed
+            store.delete(st.parent.id)?;
+            return Err(e);
+        }
+    };
     while let Ok(ev) = rx.try_recv() {
         events += 1;
         st.note_event(&mut seen, ev);
@@ -426,7 +438,10 @@ fn start_notify(roots: &[PathBuf], tx: mpsc::Sender<Event>) -> Result<notify::Re
         }
         Err(e) => {
             // an error can mean lost events, so everything is walked again
-            eprintln!("footprints: daemon watcher error ({e}); walking every root again");
+            eprintln!(
+                "footprints: daemon watcher error ({}); walking every root again",
+                crate::output::sanitise(&e.to_string())
+            );
             let _ = tx.send(Event::rescan());
         }
     })
@@ -495,18 +510,24 @@ impl<'a> State<'a> {
     }
 
     fn watched(&self, p: &Path) -> bool {
-        self.roots
-            .iter()
-            .any(|r| crate::platform::key_starts_with(p, r))
-            && !self
-                .excl
-                .iter()
-                .any(|x| crate::platform::key_starts_with(p, x))
-            && !p.components().any(|c| {
+        // only the part of the path below its root is checked for skipped folders, so a
+        // project that itself lives under a folder named target or node_modules is still
+        // recorded while those folders inside it are not
+        let below_root_skipped = |r: &PathBuf| {
+            let depth = crate::platform::normalise(r).components().count();
+            p.components().skip(depth).any(|c| {
                 snapshot::SKIP_DIRS
                     .iter()
                     .any(|s| c.as_os_str() == std::ffi::OsStr::new(s))
             })
+        };
+        self.roots
+            .iter()
+            .any(|r| crate::platform::key_starts_with(p, r) && !below_root_skipped(r))
+            && !self
+                .excl
+                .iter()
+                .any(|x| crate::platform::key_starts_with(p, x))
     }
 
     fn note_event(&mut self, seen: &mut BTreeMap<PathBuf, Seen>, ev: Event) {
@@ -551,7 +572,7 @@ impl<'a> State<'a> {
                 eprintln!(
                     "footprints: {} holds more than {} files, so the rescan after lost events \
                      stopped there",
-                    r.display(),
+                    crate::output::sanitise(&r.to_string_lossy()),
                     snapshot::max_files()
                 );
             }
@@ -631,7 +652,12 @@ impl<'a> State<'a> {
         let cur = match snapshot::capture(self.store, p) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("footprints: daemon skipped {}: {e:#}", p.display());
+                // the name and the error chain both come from whatever wrote the file
+                eprintln!(
+                    "footprints: daemon skipped {}: {}",
+                    crate::output::sanitise(&p.to_string_lossy()),
+                    crate::output::sanitise(&format!("{e:#}"))
+                );
                 return Ok(());
             }
         };
@@ -940,7 +966,9 @@ mod fanotify {
             // alignment of the buffer
             let m: libc::fanotify_event_metadata =
                 unsafe { std::ptr::read_unaligned(buf[off..].as_ptr().cast()) };
-            if m.event_len as usize == 0 {
+            // a record shorter than its own header is corrupt (a length of zero would never
+            // move on) so nothing from here to the end of the read can be trusted
+            if (m.event_len as usize) < size {
                 break;
             }
             if m.fd >= 0 {
@@ -955,6 +983,101 @@ mod fanotify {
             off += m.event_len as usize;
         }
         out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse;
+        use std::os::fd::IntoRawFd;
+
+        const SIZE: usize = std::mem::size_of::<libc::fanotify_event_metadata>();
+
+        /// one metadata record as the kernel lays it out, with `len` as its claimed length.
+        /// Bit 31 of the mask is set so that a header read 8 bytes into this record finds a
+        /// negative descriptor there and never closes a real one.
+        fn record(len: u32, fd: i32, pid: i32) -> Vec<u8> {
+            let m = libc::fanotify_event_metadata {
+                event_len: len,
+                vers: libc::FANOTIFY_METADATA_VERSION,
+                reserved: 0,
+                metadata_len: SIZE as u16,
+                mask: libc::FAN_CLOSE_WRITE | 0x8000_0000,
+                fd,
+                pid,
+            };
+            // SAFETY: the struct is plain old data of exactly SIZE bytes
+            let bytes: [u8; SIZE] = unsafe { std::mem::transmute(m) };
+            bytes.to_vec()
+        }
+
+        fn null_fd() -> i32 {
+            std::fs::File::open("/dev/null").unwrap().into_raw_fd()
+        }
+
+        fn close(fd: i32) {
+            // SAFETY: the descriptor was opened by this test and is closed once
+            unsafe { libc::close(fd) };
+        }
+
+        #[test]
+        fn a_record_shorter_than_its_header_stops_the_parse() {
+            for bad in [0u32, 8, 23] {
+                let (first, next) = (null_fd(), null_fd());
+                let mut buf = record(SIZE as u32, first, 41);
+                // the short record is cut to its claimed length, so a parse that trusts the
+                // length finds a valid record with a real descriptor straight after it
+                let mut short = record(bad, -1, 42);
+                short.truncate((bad as usize).max(if bad == 0 { SIZE } else { 0 }));
+                buf.extend(short);
+                buf.extend(record(SIZE as u32, next, 43));
+                assert_eq!(parse(&buf), vec![(first, 41)], "length {bad}");
+                close(first);
+                close(next);
+            }
+        }
+
+        #[test]
+        fn overflow_markers_are_skipped_and_valid_records_kept() {
+            let fd = null_fd();
+            let mut buf = record(SIZE as u32, -1, 1);
+            buf.extend(record(SIZE as u32, fd, 2));
+            assert_eq!(parse(&buf), vec![(fd, 2)]);
+            close(fd);
+        }
+
+        #[test]
+        fn a_record_running_past_the_buffer_ends_the_parse() {
+            let fd = null_fd();
+            let mut buf = record(SIZE as u32 * 4, fd, 7);
+            buf.extend(record(SIZE as u32, -1, 8));
+            assert_eq!(parse(&buf), vec![(fd, 7)]);
+            close(fd);
+            assert!(
+                parse(&buf[..SIZE - 1]).is_empty(),
+                "a partial header is never read"
+            );
+        }
+
+        #[test]
+        fn a_record_in_another_version_is_skipped() {
+            let (other, fd) = (null_fd(), null_fd());
+            let mut buf = record(SIZE as u32, other, 3);
+            // byte 4 is the version
+            buf[4] = libc::FANOTIFY_METADATA_VERSION.wrapping_add(1);
+            buf.extend(record(SIZE as u32, fd, 4));
+            assert_eq!(parse(&buf), vec![(fd, 4)]);
+            // parse closed the skipped record's descriptor itself, so only one is closed here
+            close(fd);
+        }
+
+        #[test]
+        fn an_unaligned_buffer_parses() {
+            let fd = null_fd();
+            let mut buf = vec![0u8];
+            buf.extend(record(SIZE as u32, fd, 9));
+            assert_eq!(parse(&buf[1..]), vec![(fd, 9)]);
+            close(fd);
+        }
     }
 }
 
@@ -971,8 +1094,8 @@ mod usn {
     use std::sync::mpsc;
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_NAME_NORMALIZED,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
+        CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+        FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
         GetFinalPathNameByHandleW, OPEN_EXISTING, OpenFileById, VOLUME_NAME_DOS,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -1048,7 +1171,7 @@ mod usn {
                 );
             }
             let vol = Volume(h);
-            let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
+            let mut data = USN_JOURNAL_DATA_V0::default();
             let mut ret = 0u32;
             // SAFETY: data is a plain struct of the size given
             let ok = unsafe {
@@ -1146,10 +1269,15 @@ mod usn {
     }
 
     fn path_of(vol: &Volume, id: u64) -> Option<PathBuf> {
-        let mut desc: FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
-        desc.dwSize = std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32;
-        desc.Type = FileIdType;
-        desc.Anonymous.FileId = id as i64;
+        // the union starts from its zeroed default, so the 8 bytes past the file id are zero
+        // as well and not left unset
+        let mut file = FILE_ID_DESCRIPTOR_0::default();
+        file.FileId = id as i64;
+        let desc = FILE_ID_DESCRIPTOR {
+            dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+            Type: FileIdType,
+            Anonymous: file,
+        };
         // SAFETY: desc is fully initialised; the handle is checked and closed
         unsafe {
             let h = OpenFileById(
@@ -1438,6 +1566,349 @@ mod tests {
         assert_eq!(rows.len(), 1, "the change is recorded, not skipped");
         assert!(rows[0].reversible);
         assert!(rows[0].note.as_deref().unwrap().contains("shell command"));
+    }
+
+    #[test]
+    fn only_folders_below_a_root_decide_what_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(&d.path().join("home")).unwrap();
+        let base = crate::platform::canonical(d.path()).unwrap();
+        for above in snapshot::SKIP_DIRS {
+            let root = base.join(above).join("app");
+            fs::create_dir_all(&root).unwrap();
+            let st = state(&store, &root, false);
+            assert!(st.watched(&root.join("a.txt")), "a root under {above}");
+            assert!(st.watched(&root.join("src/b.txt")), "a root under {above}");
+            for below in snapshot::SKIP_DIRS {
+                assert!(
+                    !st.watched(&root.join(below).join("x")),
+                    "{below} below a root under {above}"
+                );
+                assert!(
+                    !st.watched(&root.join("src").join(below).join("x")),
+                    "{below} deeper below a root under {above}"
+                );
+            }
+            assert!(!st.watched(&base.join(above).join("other.txt")), "outside");
+            // a root that is itself named like a skipped folder: its own name never counts
+            let named = base.join("w").join(above);
+            fs::create_dir_all(&named).unwrap();
+            let st = state(&store, &named, false);
+            assert!(st.watched(&named.join("a.txt")), "a root named {above}");
+            for below in snapshot::SKIP_DIRS {
+                assert!(
+                    !st.watched(&named.join(below).join("x")),
+                    "{below} below a root named {above}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn notify_events_map_to_changes() {
+        use notify::event::{
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, Flag, MetadataKind,
+            ModifyKind, RemoveKind, RenameMode,
+        };
+        let of = |k: EventKind| Change::of(&notify::Event::new(k));
+        assert_eq!(
+            of(EventKind::Create(CreateKind::File)),
+            Some(Change::Create)
+        );
+        assert_eq!(
+            of(EventKind::Create(CreateKind::Folder)),
+            Some(Change::Create)
+        );
+        for mode in [
+            RenameMode::Any,
+            RenameMode::From,
+            RenameMode::To,
+            RenameMode::Both,
+        ] {
+            assert_eq!(
+                of(EventKind::Modify(ModifyKind::Name(mode))),
+                Some(Change::Rename),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(
+            of(EventKind::Modify(ModifyKind::Data(DataChange::Content))),
+            Some(Change::Modify)
+        );
+        assert_eq!(
+            of(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))),
+            Some(Change::Modify)
+        );
+        assert_eq!(
+            of(EventKind::Remove(RemoveKind::File)),
+            Some(Change::Remove)
+        );
+        // inotify's close after write is the one access that means the file changed
+        assert_eq!(
+            of(EventKind::Access(AccessKind::Close(AccessMode::Write))),
+            Some(Change::Modify)
+        );
+        // the daemon's own reads produce these, so following them would loop
+        for k in [
+            AccessKind::Read,
+            AccessKind::Open(AccessMode::Any),
+            AccessKind::Close(AccessMode::Read),
+            AccessKind::Any,
+        ] {
+            assert_eq!(of(EventKind::Access(k)), None, "{k:?}");
+        }
+        assert_eq!(of(EventKind::Any), Some(Change::Other));
+        assert_eq!(of(EventKind::Other), Some(Change::Other));
+        // a rescan flag wins over the kind it arrives with
+        let lost = notify::Event::new(EventKind::Access(AccessKind::Read)).set_flag(Flag::Rescan);
+        assert_eq!(Change::of(&lost), Some(Change::Rescan));
+    }
+
+    #[test]
+    fn skipped_directories_are_never_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let (store, root) = daemon(&d);
+        for s in snapshot::SKIP_DIRS {
+            fs::create_dir_all(root.join(s).join("deep")).unwrap();
+            fs::write(root.join(s).join("deep/old.txt"), "old\n").unwrap();
+        }
+        fs::write(root.join("a.txt"), "v1\n").unwrap();
+        let mut st = state(&store, &root, true);
+        let mut events = vec![];
+        for s in snapshot::SKIP_DIRS {
+            let new = root.join(s).join("new.txt");
+            fs::write(&new, "x\n").unwrap();
+            fs::write(root.join(s).join("deep/old.txt"), "changed\n").unwrap();
+            events.push(ev(&new, Change::Create));
+            events.push(ev(&root.join(s).join("deep/old.txt"), Change::Modify));
+            events.push(ev(&root.join(s), Change::Modify));
+        }
+        fs::write(root.join("a.txt"), "v2\n").unwrap();
+        events.push(ev(&root.join("a.txt"), Change::Modify));
+        drive(&mut st, events);
+        // a rescan walks every root again and must skip the same folders
+        drive(&mut st, vec![Event::rescan()]);
+        let rows = file_rows(&store);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].target, root.join("a.txt").to_string_lossy());
+    }
+
+    #[test]
+    fn events_inside_the_data_folder_are_never_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        // the root holds the data folder, as a root of the whole home folder would
+        let (store, _) = daemon(&d);
+        let base = crate::platform::canonical(d.path()).unwrap();
+        let mut st = state(&store, &base, false);
+        let inside = base.join("home").join("stray.txt");
+        fs::write(&inside, "x\n").unwrap();
+        fs::write(base.join("outside.txt"), "y\n").unwrap();
+        drive(
+            &mut st,
+            vec![
+                ev(&inside, Change::Create),
+                ev(&base.join("home/ledger.db"), Change::Modify),
+                ev(&base.join("outside.txt"), Change::Create),
+            ],
+        );
+        let rows = file_rows(&store);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].target, base.join("outside.txt").to_string_lossy());
+    }
+
+    #[test]
+    fn a_directory_that_arrives_whole_is_walked_and_not_deletable() {
+        let d = tempfile::tempdir().unwrap();
+        let (store, root) = daemon(&d);
+        let pkg = d.path().join("pkg");
+        fs::create_dir_all(pkg.join("sub")).unwrap();
+        fs::write(pkg.join("a.txt"), "a\n").unwrap();
+        fs::write(pkg.join("sub/b.txt"), "b\n").unwrap();
+        let mut st = state(&store, &root, true);
+        fs::rename(&pkg, root.join("pkg")).unwrap();
+        // one event for the folder and none for the files inside it
+        drive(&mut st, vec![ev(&root.join("pkg"), Change::Rename)]);
+        let rows = file_rows(&store);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        for r in &rows {
+            assert_eq!(r.kind, Kind::FileCreate, "{}", r.target);
+            assert!(!r.reversible, "{}", r.target);
+            assert!(
+                r.note.as_deref().unwrap().contains("not deleted on undo"),
+                "{:?}",
+                r.note
+            );
+        }
+    }
+
+    /// a finished file row from another tier, as a hook would leave it.
+    fn hook_row(p: &Path, hash: &str, at: i64) -> Action {
+        let mut a = Action::new("claude-code", "s1", Kind::FileWrite, &p.to_string_lossy());
+        a.time_ms = at;
+        a.end_time_ms = Some(at);
+        a.status = Status::Recorded;
+        a.post_hash = Some(hash.into());
+        a.post_size = Some(3);
+        a
+    }
+
+    fn image(hash: &str) -> Image {
+        Image {
+            exists: true,
+            hash: Some(hash.into()),
+            size: Some(3),
+            ..Image::default()
+        }
+    }
+
+    #[test]
+    fn covered_joins_only_the_newest_matching_record_of_another_tier() {
+        let d = tempfile::tempdir().unwrap();
+        let p = crate::platform::canonical(d.path()).unwrap().join("f.txt");
+        let now = now_ms();
+        let cur = image("h2");
+        // a hook row with the same post-image joins
+        assert!(covered(&p, &cur, now, &[hook_row(&p, "h2", now)], 1));
+        // one whose post-image differs is another change
+        assert!(!covered(&p, &cur, now, &[hook_row(&p, "h1", now)], 1));
+        // the same post-image from long before is not this change
+        assert!(!covered(
+            &p,
+            &cur,
+            now,
+            &[hook_row(&p, "h2", now - 60_000)],
+            1
+        ));
+        // an older matching row overtaken by a newer one (an undo) does not count
+        let ctx = [hook_row(&p, "h2", now - 1_000), hook_row(&p, "h1", now)];
+        assert!(!covered(&p, &cur, now, &ctx, 1));
+        // the daemon's own rows never cover its changes
+        let mut own = hook_row(&p, "h2", now);
+        own.tool = Some(DAEMON_TOOL.into());
+        assert!(!covered(&p, &cur, now, &[own], 1));
+        let mut child = hook_row(&p, "h2", now);
+        child.parent_id = Some(7);
+        assert!(!covered(&p, &cur, now, std::slice::from_ref(&child), 7));
+        assert!(covered(&p, &cur, now, &[child], 8));
+        // a delete is covered by a row that left nothing behind
+        let mut gone = hook_row(&p, "h2", now);
+        gone.kind = Kind::FileDelete;
+        gone.post_hash = None;
+        gone.post_size = None;
+        let absent = Image::default();
+        assert!(covered(&p, &absent, now, std::slice::from_ref(&gone), 1));
+        // but not a file that is back on disk after it
+        assert!(!covered(&p, &cur, now, &[gone], 1));
+    }
+
+    #[test]
+    fn a_pending_file_row_covers_only_while_its_post_hook_may_come() {
+        let d = tempfile::tempdir().unwrap();
+        let p = crate::platform::canonical(d.path()).unwrap().join("f.txt");
+        let now = now_ms();
+        let cur = image("h9");
+        let pending = |at: i64| {
+            let mut a = hook_row(&p, "other", at);
+            a.status = Status::Pending;
+            a.end_time_ms = None;
+            a.post_hash = None;
+            a.post_size = None;
+            a
+        };
+        assert!(covered(&p, &cur, now, &[pending(now - 1_000)], 1));
+        assert!(!covered(
+            &p,
+            &cur,
+            now,
+            &[pending(now - PENDING_FILE_MS - 5_000)],
+            1
+        ));
+    }
+
+    #[test]
+    fn a_running_wrappers_directory_is_left_to_the_wrapper() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = crate::platform::canonical(d.path()).unwrap();
+        let p = dir.join("sub/f.txt");
+        let cur = image("h1");
+        let wrapper = |pid: u64| {
+            let mut a = Action::new("demo", "s2", Kind::Command, "sh -c x");
+            a.status = Status::Pending;
+            a.cwd = Some(dir.to_string_lossy().into_owned());
+            a.staging = Some(
+                dir.join(format!("{pid}-abc"))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            a
+        };
+        let me = u64::from(std::process::id());
+        assert!(covered(&p, &cur, now_ms(), &[wrapper(me)], 1));
+        // a wrapper whose process is gone records nothing more, so it covers nothing
+        assert!(!covered(&p, &cur, now_ms(), &[wrapper(4_000_000_000)], 1));
+        // nor does a live one elsewhere
+        let mut elsewhere = wrapper(me);
+        elsewhere.cwd = Some(dir.join("other").to_string_lossy().into_owned());
+        assert!(!covered(&p, &cur, now_ms(), &[elsewhere], 1));
+    }
+
+    #[test]
+    fn running_commands_names_a_recent_pending_shell_hook_in_the_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = crate::platform::canonical(d.path()).unwrap();
+        let p = dir.join("f.txt");
+        let shell = |id: i64, at: i64| {
+            let mut a = Action::new("claude-code", "s", Kind::Command, "make");
+            a.id = id;
+            a.time_ms = at;
+            a.status = Status::Pending;
+            a.cwd = Some(dir.to_string_lossy().into_owned());
+            a.manifest_hash = Some("m".into());
+            a
+        };
+        let now = now_ms();
+        let notes = running_commands(&p, &[shell(4, now)], 1);
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].starts_with("shell command #4 from claude-code"),
+            "{notes:?}"
+        );
+        // too old, finished, a wrapper with staging, the daemon's own row or another folder
+        let old = shell(5, now - PENDING_FILE_MS - 5_000);
+        let mut done = shell(6, now);
+        done.status = Status::Recorded;
+        let mut wrapper = shell(7, now);
+        wrapper.staging = Some("x".into());
+        let own = shell(1, now);
+        let mut away = shell(8, now);
+        away.cwd = Some(dir.join("other").to_string_lossy().into_owned());
+        let mut no_manifest = shell(9, now);
+        no_manifest.manifest_hash = None;
+        assert!(running_commands(&p, &[old, done, wrapper, own, away, no_manifest], 1).is_empty());
+    }
+
+    #[test]
+    fn active_sessions_lists_other_agents_near_the_change() {
+        let t = now_ms();
+        let row = |agent: &str, session: &str, at: i64| {
+            let mut a = Action::new(agent, session, Kind::Command, "x");
+            a.time_ms = at;
+            a.end_time_ms = Some(at);
+            a
+        };
+        let ctx = [
+            row("codex", "s-near", t - 5_000),
+            row("gemini", "s-soon", t + 1_000),
+            row("cursor", "s-old", t - 60_000),
+            row("cursor", "s-late", t + 10_000),
+            row(DAEMON_AGENT, "daemon-x", t),
+            row(crate::undo::UNDO_AGENT, "undo-x", t),
+            row("codex", "s-near", t - 1_000),
+        ];
+        assert_eq!(
+            active_sessions(t, &ctx),
+            vec!["s-near (codex)".to_string(), "s-soon (gemini)".to_string()]
+        );
     }
 
     #[test]

@@ -44,11 +44,18 @@ A failure in `tool_response` is noted on the action.
    command -v footprints
    ```
 
-2. Print the hook configuration:
+2. Add the hooks:
 
    ```sh
-   footprints install gemini --print
+   footprints install gemini
    ```
+
+   It shows the change to `~/.gemini/settings.json` (or `.gemini/settings.json` inside
+   `GEMINI_CLI_HOME` when that is set) as a diff and asks before it writes anything. It keeps a
+   dated backup of the original beside the file and leaves every other key and entry as it was.
+   `--project` changes `.gemini/settings.json` in the current folder instead and `--file PATH`
+   changes any other file. To merge by hand instead, `footprints install gemini --print` prints
+   this block:
 
    ```json
    {
@@ -87,15 +94,15 @@ A failure in `tool_response` is noted on the action.
    Gemini CLI reads `matcher` as a regular expression for tool events. `timeout` is in
    milliseconds. 60000 is also Gemini CLI's default.
 
-3. Merge the `hooks` block into one settings file. If the file already has a `hooks` key, add
-   these entries to its event arrays.
+   The hooks can live in either of these files. A hand merge adds the entries to the event
+   arrays of a file that already has a `hooks` key.
 
-   | File | Scope |
-   | --- | --- |
-   | `~/.gemini/settings.json` | Every project |
-   | `.gemini/settings.json` | One project |
+   | File | Scope | Install flag |
+   | --- | --- | --- |
+   | `~/.gemini/settings.json` | Every project | None |
+   | `.gemini/settings.json` | One project | `--project` |
 
-4. Hooks are on by default. `hooksConfig.enabled` in the same file turns the whole hook system
+3. Hooks are on by default. `hooksConfig.enabled` in the same file turns the whole hook system
    off when set to `false`, so check it is not.
 
 Both hooks print `{}` on standard output, since Gemini CLI parses standard output as JSON. They
@@ -146,7 +153,8 @@ Replace `<antigravity command>` with the command that starts Antigravity CLI on 
 
 ## Remove it
 
-1. Delete the two Footprints entries from the `hooks` block.
+1. Run `footprints install gemini --uninstall` (add `--project` for a project file). It removes
+   only the Footprints entries, shows the change and asks first.
 2. Delete `mcpServers.footprints` if it was added.
 3. Restart Gemini CLI.
 

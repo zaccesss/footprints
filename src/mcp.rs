@@ -5,7 +5,8 @@
 //! does not justify an SDK and its async runtime.
 
 use crate::diff;
-use crate::store::{Filter, Store};
+use crate::output::{sanitise, sanitise_lines};
+use crate::store::{Filter, Status, Store};
 use crate::undo::{self, Refused};
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -171,14 +172,36 @@ fn call(store: &Store, params: &Value) -> std::result::Result<Value, CallError> 
                 kind: None,
                 limit: Some(limit.max(1)),
             })?;
+            // a pending row's pre-image belongs to a tool call that has not finished, so its
+            // hash and size are left out here and an agent cannot probe another call's file
+            let actions: Vec<_> = actions
+                .into_iter()
+                .map(|mut a| {
+                    if a.status == Status::Pending {
+                        a.pre_hash = None;
+                        a.pre_size = None;
+                    }
+                    a
+                })
+                .collect();
             Ok(text(serde_json::to_string_pretty(&actions)?, false))
         }
         "footprints_diff" => {
             let id = id.ok_or_else(|| bad("footprints_diff needs an integer id"))?;
             match store.get(id)? {
-                Some(a) => match diff::diff(store, &a) {
+                // the pre-image of a call still in progress is not shown, not even its hash
+                Some(a) if a.status == Status::Pending => Ok(text(
+                    format!(
+                        "#{id} is pending: its tool call has not finished, so there is no diff yet"
+                    ),
+                    true,
+                )),
+                Some(a) => match diff::diff_raw(store, &a) {
                     Ok(d) => Ok(text(d, false)),
-                    Err(e) => Ok(text(format!("diff failed: {e:#}"), true)),
+                    Err(e) => Ok(text(
+                        format!("diff failed: {}", sanitise(&format!("{e:#}"))),
+                        true,
+                    )),
                 },
                 None => Ok(text(format!("no action with id {id}"), true)),
             }
@@ -192,18 +215,36 @@ fn call(store: &Store, params: &Value) -> std::result::Result<Value, CallError> 
             }
             let opts = undo::UndoOpts::agent();
             let result = match (id, s("session")) {
-                (Some(id), None) => undo::undo_one(store, id, &opts).map(|u| u.to_string()),
+                (Some(id), None) => {
+                    undo::undo_one(store, id, &opts).map(|u| sanitise(&u.to_string()).into_owned())
+                }
                 (None, Some(sess)) => undo::undo_session(store, &sess, &opts).map(|r| {
-                    let mut lines: Vec<String> = r.done.iter().map(|u| u.to_string()).collect();
-                    lines.extend(r.skipped.iter().map(|(_, why)| format!("skipped: {why}")));
+                    let mut lines: Vec<String> = r
+                        .done
+                        .iter()
+                        .map(|u| sanitise(&u.to_string()).into_owned())
+                        .collect();
+                    lines.extend(
+                        r.skipped
+                            .iter()
+                            .map(|(_, why)| format!("skipped: {}", sanitise(why))),
+                    );
                     lines.join("\n")
                 }),
                 _ => return Err(bad("footprints_undo needs either id or session, not both")),
             };
+            // a reply quotes paths and session names, which an MCP client may show in a
+            // terminal. Each success line is escaped where it is built above and a refusal
+            // keeps only the line breaks of its own layout
             Ok(match result {
                 Ok(msg) => text(msg, false),
-                Err(e) if e.is::<Refused>() => text(e.to_string(), true),
-                Err(e) => text(format!("undo failed: {e:#}"), true),
+                Err(e) if e.is::<Refused>() => {
+                    text(sanitise_lines(&e.to_string()).into_owned(), true)
+                }
+                Err(e) => text(
+                    format!("undo failed: {}", sanitise(&format!("{e:#}"))),
+                    true,
+                ),
             })
         }
         other => Err(bad(format!("unknown tool {other}"))),

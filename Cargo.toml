@@ -6,11 +6,11 @@ rust-version = "1.89"
 description = "See and undo what AI agents do on your machine: a local ledger of file writes, shell commands and network calls with one-step undo"
 license = "Apache-2.0"
 repository = "https://github.com/zaccesss/footprints"
-homepage = "https://isaacadjei.me"
+homepage = "https://isaacadjei.me/projects/footprints"
 readme = "README.md"
 keywords = ["agents", "undo", "audit", "ledger", "mcp"]
 categories = ["command-line-utilities", "development-tools", "filesystem"]
-exclude = [".github/", "app/", "assets/", "packaging/"]
+exclude = [".github/", "app/", "assets/", "packaging/", "deny.toml"]
 
 [dependencies]
 anyhow = "1.0.104"

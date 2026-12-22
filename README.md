@@ -9,10 +9,10 @@
 See and undo what AI agents do on your machine.
 
 [![CI](https://github.com/zaccesss/footprints/actions/workflows/ci.yml/badge.svg)](https://github.com/zaccesss/footprints/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/zaccesss/footprints)](https://github.com/zaccesss/footprints/releases/latest)
 [![Licence](https://img.shields.io/badge/licence-Apache%202.0-blue.svg)](LICENSE)
 [![crates.io version](https://img.shields.io/crates/v/footprints)](https://crates.io/crates/footprints)
 [![crates.io downloads](https://img.shields.io/crates/d/footprints)](https://crates.io/crates/footprints)
-[![Homebrew tap release](https://img.shields.io/github/v/release/zaccesss/footprints?label=brew%20zaccesss%2Ftap)](https://github.com/zaccesss/homebrew-tap/blob/main/Formula/footprints.rb)
 
 Footprints is a local ledger of what AI coding agents do: every file they write, create or
 delete, every shell command they run and every network call their tools report. Each file change
@@ -41,6 +41,7 @@ and reversed without losing the good ones around it.
 - **Prune without losing anything by accident.** `footprints prune` removes old history by age,
   session, agent or a size budget. It shows what would go first, keeps every file copy still in
   use and moves the rest to the Trash as an archive that `footprints import` restores.
+  `footprints budget` keeps the data folder within a size on its own.
 - **Exportable.** OpenTelemetry GenAI spans for Jaeger, Langfuse or any OTLP tool.
 
 ```mermaid
@@ -76,7 +77,7 @@ flowchart LR
 | --- | --- |
 | macOS (arm64 and x86_64) | APFS clones for cheap pre-images. FSEvents for watching |
 | Linux (x86_64 and aarch64) | Reflinks on Btrfs, XFS and bcachefs, plain copies elsewhere. inotify, with optional fanotify |
-| Windows (x86_64) | Plain copies. ReadDirectoryChangesW, with an optional USN journal reader. Read-only attributes are not restored |
+| Windows (x86_64) | Plain copies. ReadDirectoryChangesW, with an optional USN journal reader. The read-only attribute is restored on undo |
 
 CI tests all three with a real end-to-end run. The menu bar app runs on all three too, in the
 macOS menu bar, the Windows notification area and a Linux panel through AppIndicator. Its release
@@ -126,12 +127,15 @@ $ footprints undo 2
 undid #2: restored /Users/me/demo/config.toml (recorded as #3 in session undo-c41baf35)
 ```
 
-For an agent with native hooks, print its configuration and merge it into the agent's settings.
-Footprints never edits agent settings itself:
+For an agent with native hooks, `footprints install` adds the hooks to the agent's settings
+file. It shows the change as a diff, writes nothing until the answer is yes and keeps the original
+as a dated backup beside the file:
 
 ```sh
-footprints install claude-code --print
+footprints install claude-code
 ```
+
+`footprints install claude-code --print` only prints the snippet, to merge by hand.
 
 Every command and flag is in [the command reference](docs/commands.md).
 
@@ -139,7 +143,7 @@ Every command and flag is in [the command reference](docs/commands.md).
 
 | Recorded | Undo |
 | --- | --- |
-| A file write, create or delete | Yes, mode included, unless the file changed since |
+| A file write, create or delete | Yes, mode included (the read-only attribute on Windows), unless the file changed since |
 | A shell command | Not as a whole. Each file it changed in its working directory can be undone |
 | A network call | Never. It is recorded so it can be seen |
 | A file over 32 MiB, a symlink or a directory | Recorded but not reversible |
@@ -153,7 +157,8 @@ Everything stays on the machine and nothing is sent anywhere. The ledger and blo
 `~/.local/share/footprints` (`%LOCALAPPDATA%\footprints` on Windows) and are private to the user
 account. The blob store keeps copies of every file an agent touched, secrets included. Old
 history is removed with `footprints prune`, which sends an archive to the Trash rather than
-deleting it outright and is never offered to agents over MCP.
+deleting it outright and is never offered to agents over MCP. `footprints budget` does the same
+on its own to keep the data folder within a size.
 [Data and privacy](docs/data-and-privacy.md) has the details.
 
 ## Documentation
@@ -175,7 +180,7 @@ What is done, what is next and what is deliberately later is in [ROADMAP.md](ROA
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose a change, [SUPPORT.md](SUPPORT.md) for
 where to ask for help and [SECURITY.md](SECURITY.md) for reporting a vulnerability. Accessibility of
-the CLI output is described in [ACCESSIBILITY.md](ACCESSIBILITY.md).
+the CLI output and the menu bar app is described in [ACCESSIBILITY.md](ACCESSIBILITY.md).
 
 ## Licence
 

@@ -10,11 +10,15 @@ body:
       label: Which part?
       options:
         - A new agent adapter
+        - footprints install
         - Capture (hooks, wrapper or operating system)
+        - Daemon
         - undo
         - log, show or diff
+        - prune, import or budget
         - export --otel
         - MCP server
+        - Menu bar app
         - Docs
         - Something else
     validations:

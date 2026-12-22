@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
 use clap::{ArgGroup, Parser, Subcommand};
-use footprints::output::{self, Paint};
+use footprints::output::{self, Paint, sanitise, sanitise_lines};
 use footprints::store::{Filter, Kind, Store};
 use footprints::undo::{self, Refused};
-use footprints::{daemon, diff, export, hook, mcp, prune, run};
+use footprints::{budget, daemon, diff, export, hook, install, mcp, prune, run};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,8 +13,10 @@ use std::process::ExitCode;
 const EXIT_REFUSED: u8 = 3;
 
 #[derive(Parser)]
+// a fixed bin_name keeps usage lines the same on Windows, where argv[0] ends in .exe
 #[command(
     name = "footprints",
+    bin_name = "footprints",
     version,
     about = "See and undo what AI agents do on your machine",
     long_about = "See and undo what AI agents do on your machine.\n\n\
@@ -98,7 +100,7 @@ enum Cmd {
         #[arg(long, global = true)]
         agent: Option<String>,
     },
-    /// print the configuration that connects an agent to footprints
+    /// add the hooks that connect an agent to footprints, after showing the change and asking
     Install {
         #[command(subcommand)]
         target: InstallTarget,
@@ -194,12 +196,37 @@ enum Cmd {
     },
     /// restore the actions in an archive made by `footprints prune`
     ///
-    /// Every action keeps its original id. The archive is read and left as it is. Import
-    /// refuses when an id in the archive is already in the ledger, which means it was
-    /// restored before.
+    /// Every action keeps its original id. The archive is read and left as it is.
+    ///
+    /// Import stops if an id is already in the ledger. Every action there means it was
+    /// restored.
+    ///
+    /// Only some of them there means it was restored and then partly pruned, so keep it.
+    ///
+    /// A different action at an id means the archive cannot go into this ledger, so keep it.
     Import {
         /// the archive folder, taken out of the Trash first
         archive: PathBuf,
+        /// print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// keep the data folder within a size by pruning the oldest actions automatically
+    ///
+    /// `footprints budget <SIZE>` sets the budget and shows what the next check would prune;
+    /// it prunes nothing itself. `footprints budget` shows the budget, the data folder's size
+    /// and what the last check did. `footprints budget off` turns it off. The check runs at
+    /// most once a day, after a run, recover, daemon, log, show, diff or undo that footprints
+    /// itself completed. A run counts whatever the exit status of the command it wrapped. The
+    /// check prunes the oldest actions first and only those that finished more than 24 hours
+    /// ago, into one archive in the Trash that `footprints import` restores. It skips while
+    /// another footprints process has the ledger open and holds back for 24 hours after an
+    /// import. There is no timer and the budget is not offered over MCP.
+    #[command(override_usage = "footprints budget [SIZE | off] [--json]")]
+    Budget {
+        /// a size such as 500MB or 2GiB; `off` removes the budget
+        #[arg(value_name = "SIZE", value_parser = budget::parse_setting)]
+        setting: Option<budget::Setting>,
         /// print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -218,57 +245,52 @@ enum HookPhase {
 enum InstallTarget {
     /// Claude Code hooks for settings.json
     ClaudeCode {
-        /// print the snippet (the only mode in this version; nothing is written)
-        #[arg(long)]
-        print: bool,
+        #[command(flatten)]
+        args: InstallArgs,
     },
     /// Cursor hooks for hooks.json
     Cursor {
-        /// print the snippet (the only mode in this version; nothing is written)
-        #[arg(long)]
-        print: bool,
+        #[command(flatten)]
+        args: InstallArgs,
     },
     /// OpenAI Codex CLI hooks for hooks.json
     Codex {
-        /// print the snippet (the only mode in this version; nothing is written)
-        #[arg(long)]
-        print: bool,
+        #[command(flatten)]
+        args: InstallArgs,
     },
     /// Gemini CLI hooks for settings.json
     Gemini {
-        /// print the snippet (the only mode in this version; nothing is written)
-        #[arg(long)]
-        print: bool,
+        #[command(flatten)]
+        args: InstallArgs,
     },
 }
 
+#[derive(clap::Args)]
+struct InstallArgs {
+    /// print the hooks snippet and change nothing
+    #[arg(long, conflicts_with_all = ["project", "file", "yes", "uninstall"])]
+    print: bool,
+    /// change the settings file in the current folder instead of the user-level one
+    #[arg(long, conflicts_with = "file")]
+    project: bool,
+    /// change this settings file instead
+    #[arg(long, value_name = "PATH")]
+    file: Option<PathBuf>,
+    /// write the change without asking
+    #[arg(long, short = 'y')]
+    yes: bool,
+    /// remove the footprints hooks instead of adding them
+    #[arg(long)]
+    uninstall: bool,
+}
+
 impl InstallTarget {
-    fn parts(&self) -> (bool, &'static str, &'static str, &'static str) {
+    fn parts(&self) -> (&InstallArgs, install::Agent) {
         match self {
-            InstallTarget::ClaudeCode { print } => (
-                *print,
-                "claude-code",
-                "~/.claude/settings.json or .claude/settings.json",
-                footprints::CLAUDE_CODE_SETTINGS,
-            ),
-            InstallTarget::Cursor { print } => (
-                *print,
-                "cursor",
-                "~/.cursor/hooks.json or .cursor/hooks.json",
-                footprints::CURSOR_HOOKS,
-            ),
-            InstallTarget::Codex { print } => (
-                *print,
-                "codex",
-                "~/.codex/hooks.json or .codex/hooks.json",
-                footprints::CODEX_HOOKS,
-            ),
-            InstallTarget::Gemini { print } => (
-                *print,
-                "gemini",
-                "~/.gemini/settings.json or .gemini/settings.json",
-                footprints::GEMINI_SETTINGS,
-            ),
+            InstallTarget::ClaudeCode { args } => (args, install::Agent::ClaudeCode),
+            InstallTarget::Cursor { args } => (args, install::Agent::Cursor),
+            InstallTarget::Codex { args } => (args, install::Agent::Codex),
+            InstallTarget::Gemini { args } => (args, install::Agent::Gemini),
         }
     }
 }
@@ -276,19 +298,26 @@ impl InstallTarget {
 fn main() -> ExitCode {
     // every file footprints creates holds or describes copies of user files, so none of them
     // should ever be readable by other accounts
-    #[cfg(unix)]
-    // SAFETY: umask only changes this process's file creation mask
-    unsafe {
-        libc::umask(0o077);
-    }
+    footprints::store::tighten_umask();
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
             // exit status 2 from a PreToolUse hook blocks the tool call, so a bad hook
             // argument in an agent's settings is reported without stopping the agent
             let args: Vec<String> = std::env::args().collect();
-            if args.iter().skip(1).any(|a| a == "hook") {
-                eprintln!("footprints: hook error: {e}");
+            // asking for help or the version is not an error: it is printed as usual and never
+            // waits for a payload that a person at a terminal will not send
+            let asked = matches!(
+                e.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            if !asked && args.iter().skip(1).any(|a| a == "hook") {
+                // one log line on the agent's standard error, so a newline in an argument
+                // cannot start a second line that looks like the tool's own
+                eprintln!(
+                    "footprints: hook error: {}",
+                    sanitise(e.to_string().trim_end())
+                );
                 // the agent is still writing the payload; reading it to the end first means
                 // the agent never sees a closed pipe and the reply below always arrives
                 let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
@@ -315,21 +344,40 @@ fn main() -> ExitCode {
         // a panic is caught too, so the reply below is always printed
         match std::panic::catch_unwind(|| run_hook(phase, agent)) {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("footprints: hook error: {e:#}"),
+            Ok(Err(e)) => eprintln!("footprints: hook error: {}", sanitise(&format!("{e:#}"))),
             Err(_) => eprintln!("footprints: hook error: internal panic"),
         }
         // printed even after an error, since Cursor blocks a before hook without a reply
         print!("{}", from.reply(matches!(phase, HookPhase::Pre)));
         return ExitCode::SUCCESS;
     }
+    // only after commands that already open the ledger, so hooks, MCP and prune never prune.
+    // It follows any of them that footprints itself completed, which includes a run whose
+    // wrapped command failed: that run was still recorded in full
+    let budget_check = matches!(
+        cli.cmd,
+        Cmd::Run { .. }
+            | Cmd::Recover
+            | Cmd::Daemon { .. }
+            | Cmd::Log { .. }
+            | Cmd::Show { .. }
+            | Cmd::Diff { .. }
+            | Cmd::Undo { .. }
+    );
     match dispatch(cli) {
-        Ok(code) => code,
+        Ok(code) => {
+            if budget_check && let Ok(home) = footprints::store::default_home() {
+                budget::auto_check(&home);
+            }
+            code
+        }
         Err(e) => {
             if let Some(r) = e.downcast_ref::<Refused>() {
-                eprintln!("footprints: refused: {r}");
+                eprintln!("footprints: refused: {}", sanitise_lines(&r.to_string()));
                 ExitCode::from(EXIT_REFUSED)
             } else {
-                eprintln!("footprints: error: {e:#}");
+                // the chain is one line, so a newline in a quoted path is escaped like any control
+                eprintln!("footprints: error: {}", sanitise(&format!("{e:#}")));
                 ExitCode::FAILURE
             }
         }
@@ -348,9 +396,10 @@ fn run_hook(phase: &HookPhase, agent: &str) -> Result<()> {
     Ok(())
 }
 
-/// a busy ledger is a deliberate refusal, so it exits 3 like a refused undo.
+/// a ledger that is busy or that changed under a prune is a deliberate refusal with nothing
+/// pruned, so it exits 3 like a refused undo.
 fn busy_is_refusal(e: anyhow::Error) -> anyhow::Error {
-    if e.is::<footprints::store::Busy>() {
+    if e.is::<footprints::store::Busy>() || e.is::<prune::Changed>() {
         Refused(e.to_string()).into()
     } else {
         e
@@ -420,7 +469,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                     if json {
                         print_json(&u)?;
                     } else {
-                        println!("{u}");
+                        println!("{}", sanitise(&u.to_string()));
                     }
                 }
                 (None, Some(s)) => {
@@ -429,16 +478,16 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                         print_json(&r)?;
                     } else {
                         for u in &r.done {
-                            println!("{u}");
+                            println!("{}", sanitise(&u.to_string()));
                         }
                         for (_, why) in &r.skipped {
-                            println!("skipped: {why}");
+                            println!("skipped: {}", sanitise(why));
                         }
                         println!(
                             "{} action(s) undone, {} skipped. To reverse this undo: footprints undo --session {}",
                             r.done.len(),
                             r.skipped.len(),
-                            r.session
+                            sanitise(&r.session)
                         );
                     }
                 }
@@ -462,22 +511,31 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             })?;
             let doc = serde_json::to_string_pretty(&export::otel(&actions))?;
             match output {
-                Some(p) => std::fs::write(&p, doc + "\n")
+                Some(p) => footprints::store::write_private(&p, (doc + "\n").as_bytes())
                     .with_context(|| format!("writing {}", p.display()))?,
                 None => println!("{doc}"),
             }
         }
         Cmd::Hook { .. } => unreachable!("handled in main"),
         Cmd::Install { target } => {
-            let (print, name, place, snippet) = target.parts();
-            if !print {
-                bail!(
-                    "this version only prints the snippet and never edits agent settings. Run \
-                     `footprints install {name} --print` and merge the output into {place} \
-                     yourself"
-                );
+            let (args, agent) = target.parts();
+            if args.print {
+                print!("{}", agent.snippet());
+            } else {
+                let scope = match (&args.file, args.project) {
+                    (Some(f), _) => install::Scope::File(f.clone()),
+                    (None, true) => install::Scope::Project,
+                    (None, false) => install::Scope::User,
+                };
+                install::run(
+                    agent,
+                    &install::Options {
+                        scope,
+                        yes: args.yes,
+                        uninstall: args.uninstall,
+                    },
+                )?;
             }
-            print!("{snippet}");
         }
         Cmd::Run {
             agent,
@@ -501,9 +559,9 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 "footprints: recorded command #{} in session {} with {} file change(s). See \
                  `footprints log --session {}`",
                 outcome.command_id,
-                outcome.session,
+                sanitise(&outcome.session),
                 outcome.changes.len(),
-                outcome.session
+                sanitise(&outcome.session)
             );
             return Ok(ExitCode::from(outcome.exit_code.clamp(0, 255) as u8));
         }
@@ -514,7 +572,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                 println!("nothing to recover");
             }
             for l in lines {
-                println!("{l}");
+                println!("{}", sanitise(&l));
             }
         }
         Cmd::Daemon {
@@ -538,7 +596,10 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             eprintln!(
                 "footprints: daemon stopped. {} change(s) recorded in session {}, {} already \
                  recorded by another tier. See `footprints log --session {}`",
-                r.recorded, r.session, r.joined, r.session
+                r.recorded,
+                sanitise(&r.session),
+                r.joined,
+                sanitise(&r.session)
             );
         }
         Cmd::Prune {
@@ -562,13 +623,12 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             };
             let home = footprints::store::default_home()?;
             let outcome = if yes {
-                let store = Store::open_exclusive(&home).map_err(busy_is_refusal)?;
-                let plan = prune::plan(&store, &sel)?;
-                prune::apply(&store, &plan, &prune::Disposal::from_env(permanent))?
+                prune::run(&home, &sel, &prune::Disposal::from_env(permanent))
+                    .map_err(busy_is_refusal)?
             } else {
                 // a dry run still works while the ledger is in use. It says that --yes would be
                 // refused
-                let (store, busy) = match Store::open_exclusive(&home) {
+                let (store, busy) = match prune::open(&home) {
                     Ok(s) => (s, false),
                     Err(e) if e.is::<footprints::store::Busy>() => (Store::open(&home)?, true),
                     Err(e) => return Err(e),
@@ -601,14 +661,24 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
                     r.actions,
                     r.sessions,
                     r.blobs_added,
-                    archive.display()
+                    output::sanitise(&archive.to_string_lossy())
                 );
                 if r.blobs_missing > 0 {
                     println!(
-                        "{} file copy(ies) named by these actions are in neither the archive nor                          the ledger, so the changes that need them cannot be undone",
+                        "{} file copy(ies) named by these actions are in neither the archive nor \
+                         the ledger, so the changes that need them cannot be undone",
                         r.blobs_missing
                     );
                 }
+            }
+            budget::note_import(store);
+        }
+        Cmd::Budget { setting, json } => {
+            let (text, value) = budget::command(&footprints::store::default_home()?, setting)?;
+            if json {
+                print_json(&value)?;
+            } else {
+                print!("{text}");
             }
         }
         Cmd::Mcp => {
@@ -618,4 +688,56 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// what `main` makes of an error from `prune --yes`: `Some` holds a refusal's text, which
+    /// is printed after `footprints: refused:` with exit status 3.
+    fn refusal(e: anyhow::Error) -> Option<String> {
+        busy_is_refusal(e)
+            .downcast_ref::<Refused>()
+            .map(|r| r.to_string())
+    }
+
+    #[test]
+    fn a_prune_stopped_by_a_busy_or_changed_ledger_is_a_refusal() {
+        let busy = refusal(footprints::store::Busy.into()).expect("a refusal");
+        assert!(
+            busy.starts_with("another footprints process is using the ledger"),
+            "{busy}"
+        );
+        assert_eq!(refusal(anyhow::anyhow!("the disk is full")), None);
+
+        // a real prune whose planned row changes while its archive is built
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let old = {
+            let store = Store::open(&home).unwrap();
+            let mut a = footprints::store::Action::new("demo", "s", Kind::Command, "true");
+            a.time_ms -= 3 * 24 * 60 * 60 * 1000;
+            store.insert(&a).unwrap()
+        };
+        let sel = prune::Selectors {
+            all: true,
+            ..Default::default()
+        };
+        let keep = prune::Disposal::Folder(dir.path().join("kept"));
+        let err = prune::run_paused(&home, &sel, &keep, &mut || {
+            let store = Store::open(&home).unwrap();
+            let mut a = store.require(old).unwrap();
+            a.note = Some("changed meanwhile".into());
+            store.save(&a).unwrap();
+        })
+        .unwrap_err();
+        assert_eq!(
+            refusal(err).as_deref(),
+            Some(
+                "the ledger changed while the archive was being built, so nothing was pruned. \
+                 Run the command again"
+            )
+        );
+    }
 }

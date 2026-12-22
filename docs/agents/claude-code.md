@@ -50,11 +50,18 @@ error goes in its note. An interrupted call says so too.
 
    A full path to the binary in the hook command works too.
 
-2. Print the hook configuration:
+2. Add the hooks:
 
    ```sh
-   footprints install claude-code --print
+   footprints install claude-code
    ```
+
+   It shows the change to `~/.claude/settings.json` (or `settings.json` inside `CLAUDE_CONFIG_DIR`
+   when that is set) as a diff and asks before it writes anything. It keeps a dated backup of the
+   original beside the file and leaves every other key and entry as it was. `--project` changes
+   `.claude/settings.json` in the current folder instead and `--file PATH` changes any other
+   file, such as `.claude/settings.local.json`. To merge by hand instead,
+   `footprints install claude-code --print` prints this block:
 
    ```json
    {
@@ -100,16 +107,16 @@ error goes in its note. An interrupted call says so too.
    Claude Code reads a matcher made only of names and `|` as a list of exact tool names, so it
    never matches a tool by accident.
 
-3. Merge the `hooks` block into one settings file. If the file already has a `hooks` key, add
-   these entries to its event arrays rather than replacing it.
+   The hooks can live in any of these files. A hand merge adds the entries to the event arrays
+   of a file that already has a `hooks` key rather than replacing it.
 
-   | File | Scope |
-   | --- | --- |
-   | `~/.claude/settings.json` | Every project on the machine |
-   | `.claude/settings.json` | One project, shared through the repository |
-   | `.claude/settings.local.json` | One project, kept out of the repository |
+   | File | Scope | Install flag |
+   | --- | --- | --- |
+   | `~/.claude/settings.json` | Every project on the machine | None |
+   | `.claude/settings.json` | One project, shared through the repository | `--project` |
+   | `.claude/settings.local.json` | One project, kept out of the repository | `--file .claude/settings.local.json` |
 
-4. Start a new Claude Code session. `/hooks` inside Claude Code lists the hooks it loaded and
+3. Start a new Claude Code session. `/hooks` inside Claude Code lists the hooks it loaded and
    which file each came from.
 
 The hooks print nothing on standard output and always exit 0, so they never block or alter a
@@ -158,7 +165,8 @@ That adds it for the current project only. `--scope user` adds it for every proj
 
 ## Remove it
 
-1. Delete the three Footprints entries from the `hooks` block of the settings file.
+1. Run `footprints install claude-code --uninstall` (add `--project` for a project file). It
+   removes only the Footprints entries, shows the change and asks first.
 2. Run `claude mcp remove footprints` if the MCP server was added.
 3. Start a new session. `/hooks` confirms nothing is left.
 
