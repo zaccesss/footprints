@@ -31,8 +31,8 @@ the release archive for the platform rather than building from source, so it nee
 each of the four Unix archives.
 
 The release workflow's `homebrew` job updates the tap itself. It writes the formula to the tap's
-`main` as a Zac Bot commit, which the tap's ruleset allows for the admin role, so no pull request
-counts on the maintainer's profile. Its `TAP_TOKEN` is a fine-grained token from the account that
+`main` as an automated commit, which the tap's ruleset allows for the admin role. Its
+`TAP_TOKEN` is a fine-grained token from the account that
 owns the tap, limited to `zaccesss/homebrew-tap` with Contents read and write. When the job is skipped
 or warns that the update failed, update the tap by hand the same way:
 
