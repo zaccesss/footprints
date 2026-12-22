@@ -13,8 +13,10 @@ use std::process::ExitCode;
 const EXIT_REFUSED: u8 = 3;
 
 #[derive(Parser)]
+// a fixed bin_name keeps usage lines the same on Windows, where argv[0] ends in .exe
 #[command(
     name = "footprints",
+    bin_name = "footprints",
     version,
     about = "See and undo what AI agents do on your machine",
     long_about = "See and undo what AI agents do on your machine.\n\n\

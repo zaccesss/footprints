@@ -84,6 +84,8 @@ All notable changes to Footprints are recorded here. The format follows
 
 ### Fixed
 
+- On Windows the help and usage lines name the program `footprints`, as on every other platform,
+  rather than `footprints.exe`.
 - The manual install steps in Getting started and the sample outputs in the MCP and export docs
   used 0.2.0. They now use 0.4.0, the latest release.
 - An undo that has to replace or delete a read-only file on Windows clears the attribute first and
