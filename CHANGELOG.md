@@ -6,6 +6,15 @@ All notable changes to Footprints are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The Windows binary runs on a machine without the Microsoft Visual C++ Redistributable. It
+  needed `vcruntime140.dll` before. On a clean Windows install every command printed nothing.
+  The C runtime is now part of the binary. CI runs each Windows build in a container without it.
+- The menu bar app moves to Tauri 2.12, which fixes a possible crash on Linux when no X11 display
+  can be opened (RUSTSEC-2026-0717). Building the app from source now needs Rust 1.90. The
+  command line tool still builds with 1.89.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

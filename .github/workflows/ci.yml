@@ -113,7 +113,24 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Release build
+        # the C runtime is linked into the Windows binary, as in release.yml. RUSTFLAGS replaces
+        # any flags set for one target. The warnings flag is repeated here
+        env:
+          RUSTFLAGS: -D warnings${{ contains(matrix.target, 'windows') && ' -C target-feature=+crt-static' || '' }}
         run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Run it on a clean Windows
+        # the runner has the Visual C++ runtime installed. A binary that needs it works there
+        # and fails on a new machine. The container does not have it. The first line proves that
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = "${PWD}\target\${{ matrix.target }}\release"
+          $image = "mcr.microsoft.com/windows/servercore:ltsc2025"
+          docker run --rm $image cmd /c "if exist C:\Windows\System32\vcruntime140.dll exit 1"
+          if ($LASTEXITCODE -ne 0) { throw "The container has the Visual C++ runtime. It proves nothing." }
+          $said = docker run --rm -v "${app}:C:\app:ro" $image C:\app\footprints.exe --version
+          if ($LASTEXITCODE -ne 0 -or "$said" -notmatch '^footprints \d') { throw "footprints.exe did not run (exit $LASTEXITCODE): $said" }
+          Write-Output $said
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: footprints-${{ matrix.target }}

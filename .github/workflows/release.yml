@@ -86,7 +86,12 @@ jobs:
         uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
         with:
           target: ${{ matrix.target }}
+      # the C runtime is linked into the Windows binary. Without this it needs vcruntime140.dll,
+      # which a clean Windows machine does not have. The command then prints nothing.
+      # The variable names its target and the other builds never read it
       - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       - name: Package the binary with the docs
         shell: bash
         env:
@@ -98,6 +103,10 @@ jobs:
           cp README.md LICENSE NOTICE CHANGELOG.md ACCESSIBILITY.md "$name/"
           cp -R docs "$name/docs"
           if [[ "$TARGET" == *windows* ]]; then
+            if grep -aqi 'vcruntime140' "target/$TARGET/release/footprints.exe"; then
+              echo "::error::footprints.exe needs the Visual C++ runtime, which a clean Windows machine does not have."
+              exit 1
+            fi
             cp "target/$TARGET/release/footprints.exe" "$name/"
             7z a -tzip "dist/$name.zip" "$name" > /dev/null
             asset="$name.zip"
@@ -244,7 +253,7 @@ jobs:
         # takes seconds where cargo install takes minutes. --locked reaches cargo after the --
         run: |
           read -ra args <<< "$ARGS"
-          npx --yes @tauri-apps/cli@2.11.5 build --ci "${args[@]}" -- --locked
+          npx --yes @tauri-apps/cli@2.12.6 build --ci "${args[@]}" -- --locked
       - name: Package the bundles with their sums
         shell: bash
         env:
