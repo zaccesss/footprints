@@ -1,6 +1,6 @@
 [package]
 name = "footprints-app"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.90"
 description = "A menu bar app showing today's Footprints changes with an undo button"
