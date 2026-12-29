@@ -6,6 +6,8 @@ All notable changes to Footprints are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-29
+
 ### Fixed
 
 - The Windows binary runs on a machine without the Microsoft Visual C++ Redistributable. It
@@ -405,7 +407,8 @@ All notable changes to Footprints are recorded here. The format follows
 - CI on Ubuntu and macOS running format, Clippy, tests and a release build, plus a check on the
   minimum supported Rust version, 1.89.
 
-[Unreleased]: https://github.com/zaccesss/footprints/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/zaccesss/footprints/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/zaccesss/footprints/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/zaccesss/footprints/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/zaccesss/footprints/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/zaccesss/footprints/compare/v0.2.0...v0.3.0
