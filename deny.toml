@@ -13,12 +13,4 @@ ignore = [
     # the menu bar app only, through the Linux GTK stack that Tauri pins to gtk-rs 0.18
     { id = "RUSTSEC-2024-0429", reason = "glib 0.18 has no fix; the unsound VariantStrIter and Variant::array_iter_str are used only inside glib itself and by no crate in the app's tree" },
     { id = "RUSTSEC-2024-0370", reason = "proc-macro-error is unmaintained; glib-macros 0.18 uses it at build time only and it goes with the next gtk-rs that Tauri moves to" },
-
-    # the menu bar app only, through urlpattern 0.3 in tauri-utils. Unmaintained with no known
-    # vulnerability; they go when Tauri drops urlpattern 0.3
-    { id = "RUSTSEC-2025-0075", reason = "unic-char-range is unmaintained; pulled in by urlpattern 0.3 through tauri-utils" },
-    { id = "RUSTSEC-2025-0080", reason = "unic-common is unmaintained; pulled in by urlpattern 0.3 through tauri-utils" },
-    { id = "RUSTSEC-2025-0081", reason = "unic-char-property is unmaintained; pulled in by urlpattern 0.3 through tauri-utils" },
-    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version is unmaintained; pulled in by urlpattern 0.3 through tauri-utils" },
-    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident is unmaintained; pulled in by urlpattern 0.3 through tauri-utils" },
 ]

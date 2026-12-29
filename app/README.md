@@ -15,7 +15,7 @@ be reversed without a terminal.
 ## Build
 
 The app is a separate crate with its own workspace and lock file, so `cargo test` at the root of
-the repository never compiles Tauri. It needs Rust 1.89 or later plus the Xcode command line tools
+the repository never compiles Tauri. It needs Rust 1.90 or later plus the Xcode command line tools
 on macOS, the Visual Studio C++ build tools on Windows or the WebKitGTK and AppIndicator
 development packages on Linux. The [menu bar app guide](../docs/menu-bar-app.md#build-from-source)
 lists them.
@@ -34,7 +34,7 @@ the Tauri CLI:
 
 ```sh
 cd app/src-tauri
-npx --yes @tauri-apps/cli@2.11.5 build -- --locked
+npx --yes @tauri-apps/cli@2.12.6 build -- --locked
 ```
 
 ## Releases and signing

@@ -175,7 +175,7 @@ GNOME Tweaks and the KDE System Settings page Autostart offer the same through a
 ## Build from source
 
 The app is a separate crate with its own workspace and lock file, so `cargo test` at the root of
-the repository never compiles Tauri. Every platform needs Rust 1.89 or later, plus:
+the repository never compiles Tauri. Every platform needs Rust 1.90 or later, plus:
 
 | Platform | Also needs |
 | --- | --- |
@@ -197,7 +197,7 @@ the Tauri CLI. The release workflow runs the prebuilt npm package at an exact ve
 
 ```sh
 cd app/src-tauri
-npx --yes @tauri-apps/cli@2.11.5 build -- --locked
+npx --yes @tauri-apps/cli@2.12.6 build -- --locked
 ```
 
 `cargo install tauri-cli --version "^2" --locked` then `cargo tauri build` does the same without
