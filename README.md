@@ -44,16 +44,8 @@ and reversed without losing the good ones around it.
   `footprints budget` keeps the data folder within a size on its own.
 - **Exportable.** OpenTelemetry GenAI spans for Jaeger, Langfuse or any OTLP tool.
 
-```mermaid
-flowchart LR
-    A[Agent with hooks] --> H[footprints hook]
-    B[Terminal agent] --> R[footprints run]
-    D[Any process] --> E[footprints daemon]
-    H --> L[(ledger and blobs)]
-    R --> L
-    E --> L
-    L --> C[log, diff, undo, mcp, export]
-```
+An agent with hooks reports each action itself. A terminal agent is started through `footprints run` and the daemon
+watches everything else. All three write to the same ledger, which is what `log`, `diff`, `undo` and `export` read.
 
 ## Supported agents
 
