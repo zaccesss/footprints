@@ -83,7 +83,7 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Set up the musl cross toolchain
         if: contains(matrix.target, 'musl')
-        uses: taiki-e/setup-cross-toolchain-action@0375eb1d01bea430aa3202965839a7092960a23b # v1.43.1
+        uses: taiki-e/setup-cross-toolchain-action@be8cad6b026df20e8391bf21ae06f34a569cf34a # v1.46.1
         with:
           target: ${{ matrix.target }}
       # the C runtime is linked into the Windows binary. Without this it needs vcruntime140.dll,
